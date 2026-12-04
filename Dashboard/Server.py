@@ -4363,6 +4363,11 @@ from Dashboard.discord_activity import install as _install_discord_activity
 
 discord_activity = _install_discord_activity(sys.modules[__name__])
 
+# Android TV 的 Discord 帳號連結 (OAuth2 device flow), 見 docs/discord-social-sdk.md
+from Dashboard.discord_device import install as _install_discord_device
+
+discord_device = _install_discord_device(sys.modules[__name__])
+
 _ACTIVITY_READ_PATHS = frozenset({
     '/watch', '/video_list.json', '/anime_info', '/watch/series.json',
     '/watch/skip.json', '/thumbnail.webp', '/thumbnails.json',

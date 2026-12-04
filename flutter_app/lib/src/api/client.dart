@@ -578,6 +578,38 @@ class AgpClient {
     clearMemo();
   }
 
+  // ------------------------------------------------- Discord (Android TV)
+
+  /// 電視上連結 Discord (OAuth2 device flow): 伺服器向 Discord 要一組代碼.
+  /// 範圍固定是 Social SDK 的 presence 範圍, 由伺服器決定.
+  Future<DiscordDeviceCode> discordDeviceStart(String applicationId) async {
+    final Object? data;
+    try {
+      data = await _postJson(
+          '/discord/device/start', {'application_id': applicationId});
+    } on ApiException catch (error) {
+      // 舊版伺服器沒有這條路由
+      if (error.statusCode == 404 || error.statusCode == 405) {
+        throw ApiException(error.statusCode,
+            '這台伺服器的版本太舊，還不能在電視上連結 Discord，請先更新伺服器。');
+      }
+      rethrow;
+    }
+    final code = DiscordDeviceCode.fromJson(data);
+    if (code == null) throw ApiException(502, '伺服器回應的 Discord 代碼格式不正確');
+    return code;
+  }
+
+  /// 問伺服器使用者授權了沒 (伺服器照 Discord 規定的間隔代為輪詢).
+  /// 授權成功的 token 只會交出這一次.
+  Future<DiscordDevicePoll> discordDevicePoll(String id) async =>
+      DiscordDevicePoll.fromJson(
+          await _postJson('/discord/device/poll', {'id': id}));
+
+  Future<void> discordDeviceCancel(String id) async {
+    await _postJson('/discord/device/cancel', {'id': id});
+  }
+
   // ---------------------------------------------------------------- 用戶管理
 
   Future<List<ManagedUser>> users() async {

@@ -264,6 +264,9 @@ docker run -td --name anigamerplus \
             "client_secret": "",
             "bot_token": ""
         },
+        "discord_social_sdk": {  // Android TV 連結 Discord 播放動態，詳見 docs/discord-social-sdk.md
+            "application_ids": ["1555902211140231211"]  // 允許的 App 內 Discord 應用程式 ID，不需要 secret
+        },
         "user_control": {  // 帳號系統
             // 關閉時控制臺完全不認人: 連得到這個埠的人都是管理員 (可以改設定、
             // 改 sn_list、下指令). host 只要不是 127.0.0.1 就務必開啟.
@@ -617,6 +620,9 @@ Web 控制臺默認啓用, 默認端口 5000, 支援 SSL (https), 證書保存�
         "client_secret": "",
         "bot_token": ""
     },
+    "discord_social_sdk": {  # Android TV 連結 Discord 播放動態 (device flow) 允許的應用程式 ID
+        "application_ids": ["1555902211140231211"]
+    },
     "user_control": {  # 帳號系統
         "enabled": false,  # 開啟後才有登入/註冊/用戶管理
         "allow_register": false,  # 是否開放註冊
@@ -703,7 +709,7 @@ def create_plugin(settings):
 
 詳細說明見 [flutter_app/README.md](flutter_app/README.md).
 
-App 的 Discord 播放動態使用 Discord 官方的 Discord Social SDK 與 OAuth2 授權 (舊版的 Discord 帳號登入與伺服器加密同步已移除, 伺服器會自動清掉舊資料, `/user/discord` 改為回傳 410). SDK 不在 repo 裡, 自行建置或設定 CI 前請看 [docs/discord-social-sdk.md](docs/discord-social-sdk.md).
+App 的 Discord 播放動態使用 Discord 官方的 Discord Social SDK 與 OAuth2 授權 (舊版的 Discord 帳號登入與伺服器加密同步已移除, 伺服器會自動清掉舊資料, `/user/discord` 改為回傳 410). Android TV 透過伺服器的 `/discord/device/*` 以 Discord 官方的 device flow 連結 (電視顯示 QR 碼與代碼, 在手機上授權; 伺服器不保存 token, 允許的應用程式 ID 見 `dashboard.discord_social_sdk`). SDK 不在 repo 裡, 自行建置或設定 CI 前請看 [docs/discord-social-sdk.md](docs/discord-social-sdk.md).
 
 ### iOS 下載修正（此 fork）
 

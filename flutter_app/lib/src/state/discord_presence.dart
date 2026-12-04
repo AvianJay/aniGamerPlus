@@ -1,8 +1,12 @@
 /// Discord 播放動態: 官方 Discord Social SDK (OAuth2 帳號連結 + Rich Presence).
 ///
-/// - 授權: SDK 的 Client::Authorize (裝了 Discord App 就跳過去, 沒裝就用系統
-///   瀏覽器), PKCE 與 token 交換都由 SDK 做. 範圍只有預設的 presence 範圍
-///   (`openid sdk.social_layer_presence`), 不要 `activities.write`.
+/// - 授權: 手機與平板用 SDK 的 Client::Authorize (裝了 Discord App 就跳過去,
+///   沒裝就用系統瀏覽器), PKCE 與 token 交換都由 SDK 做. Android TV 沒有瀏覽器
+///   可用, 改走 Discord 官方給主機用的 OAuth2 device flow: aniGamerPlus 伺服器向
+///   Discord 要代碼、代為輪詢, 電視顯示代碼與 QR 碼讓使用者在手機上授權, 拿到
+///   的 token 一樣交給 SDK (UpdateToken + Connect). 範圍只有預設的 presence
+///   範圍 (`openid sdk.social_layer_presence`), 不要 `activities.write`; 整個
+///   流程都是 public client, 沒有任何 client secret.
 /// - token: access / refresh token 存在系統安全儲存區 (Keychain /
 ///   Keystore), 一個伺服器帳號一份, 換帳號互不相通. 不寫進記錄、不上傳.
 /// - 連線: 有在播才連, 停了 30 秒就把 SDK client 整個關掉 (原生端的回呼輪詢
@@ -24,6 +28,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../api/client.dart';
+import '../api/models.dart';
 import '../util/device.dart';
 import 'cast.dart';
 import 'discord_playback.dart';
@@ -97,32 +102,61 @@ class _Credentials {
   }
 }
 
+/// Android TV 的 Discord 授權 (OAuth2 device flow) 由 aniGamerPlus 伺服器代辦:
+/// 向 Discord 要代碼、照 Discord 規定的間隔輪詢. device_code 不會到電視上.
+abstract class DiscordDeviceLink {
+  Future<DiscordDeviceCode> start(String applicationId);
+  Future<DiscordDevicePoll> poll(String id);
+  Future<void> cancel(String id);
+}
+
+/// 走目前登入的伺服器 (Dashboard/discord_device.py)
+class ServerDiscordDeviceLink implements DiscordDeviceLink {
+  ServerDiscordDeviceLink(this.client);
+  final AgpClient client;
+
+  @override
+  Future<DiscordDeviceCode> start(String applicationId) =>
+      client.discordDeviceStart(applicationId);
+  @override
+  Future<DiscordDevicePoll> poll(String id) => client.discordDevicePoll(id);
+  @override
+  Future<void> cancel(String id) => client.discordDeviceCancel(id);
+}
+
 class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
   DiscordPresence(
     this.prefs, {
     FlutterSecureStorage? storage,
     DiscordSdkApi? sdk,
+    DiscordDeviceLink? deviceLink,
     bool? platformSupported,
+    bool? television,
     DateTime Function()? clock,
     Future<void> Function()? clearLegacyWebData,
     this.updateInterval = const Duration(seconds: 5),
     this.idleDisconnect = const Duration(seconds: 30),
     this.retryDelay = const Duration(seconds: 5),
+    this.devicePollUnit = const Duration(seconds: 1),
   })  : _storage = storage ??
             const FlutterSecureStorage(
                 iOptions: IOSOptions(
                     accessibility:
                         KeychainAccessibility.first_unlock_this_device)),
         sdk = sdk ?? DiscordSocialSdk(),
+        _deviceLink = deviceLink,
         _platformSupported = platformSupported ??
-            (!kIsWeb && (Platform.isAndroid || Platform.isIOS) && !Device.tv),
+            (!kIsWeb && (Platform.isAndroid || Platform.isIOS)),
+        _television = television,
         _clock = clock ?? DateTime.now,
         _clearLegacyWebData = clearLegacyWebData ?? _deleteLegacyWebViewData;
 
   final Prefs prefs;
   final DiscordSdkApi sdk;
   final FlutterSecureStorage _storage;
+  final DiscordDeviceLink? _deviceLink;
   final bool _platformSupported;
+  final bool? _television;
   final DateTime Function() _clock;
   final Future<void> Function() _clearLegacyWebData;
 
@@ -134,6 +168,9 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 連不上時第一次重試的間隔, 之後加倍
   final Duration retryDelay;
+
+  /// device flow 的時間單位: Discord 給的間隔與期限都是秒 (測試會調小)
+  final Duration devicePollUnit;
 
   String _scope = '';
   bool _scopeLoaded = false;
@@ -157,6 +194,10 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
   /// 正在等使用者在 Discord / 瀏覽器裡按下授權
   bool authorizing = false;
 
+  /// Android TV: 正在顯示的代碼 (給使用者在手機上輸入或掃描)
+  DiscordDeviceCode? deviceCode;
+  Completer<void>? _deviceCancel;
+
   DiscordPlayback? _playback, _sent;
   bool _sentOnce = false, _sending = false;
   DateTime _sentAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -172,22 +213,25 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
   String get name => _credentials?.name ?? '';
   DiscordClientStatus get clientStatus => _clientStatus;
 
-  /// 這台裝置能不能用 (Android / iOS 手機與平板; Android TV 不行)
+  /// Android TV: 授權改走 device flow (由伺服器代辦)
+  bool get television =>
+      _television ?? (!kIsWeb && Platform.isAndroid && Device.tv);
+
+  /// 這台裝置能不能用 (Android / iOS; Android TV 要透過伺服器授權)
   bool get supported =>
-      _platformSupported && (_availability?.supported ?? true);
+      _platformSupported &&
+      (!television || _deviceLink != null) &&
+      (_availability?.supported ?? true);
 
   /// 舊版登入已經刪掉, 還沒用官方授權重新連結
   bool get needsRelink => prefs.discordLegacyNotice && !linked;
 
   String get unsupportedReason {
-    if (!_platformSupported) {
-      return Device.tv
-          ? 'Android TV 沒有 Discord 官方支援的授權方式，請在手機或平板上使用播放動態。'
-          : 'Discord 播放動態僅支援 Android 與 iOS。';
+    if (!_platformSupported) return 'Discord 播放動態僅支援 Android 與 iOS。';
+    if (television && _deviceLink == null) {
+      return '這個版本無法在電視上連結 Discord。';
     }
     switch (_availability?.reason) {
-      case 'television':
-        return 'Android TV 沒有 Discord 官方支援的授權方式，請在手機或平板上使用播放動態。';
       case 'no_application_id':
         return '這個版本沒有設定 Discord 應用程式 ID，無法使用播放動態。';
       default:
@@ -197,7 +241,10 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
 
   String get status {
     if (!supported) return unsupportedReason;
-    if (authorizing) return '等待 Discord 授權…';
+    if (authorizing) {
+      if (!television) return '等待 Discord 授權…';
+      return deviceCode == null ? '正在取得 Discord 連結代碼…' : '請在手機上完成 Discord 授權';
+    }
     if (_problem.isNotEmpty) return _problem;
     if (!linked) {
       return needsRelink
@@ -246,6 +293,7 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
     final account = username.toLowerCase();
     final scope = '$server\n$account';
     if (_scope == scope && _scopeLoaded) return;
+    _abortDeviceFlow();
     final generation = ++_generation;
     _observe();
     _scope = scope;
@@ -274,16 +322,22 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
 
   /// 用 Discord 官方授權連結帳號.
   Future<void> authorize() async {
-    if (!_platformSupported) throw ApiException(400, unsupportedReason);
+    if (!_platformSupported || (television && _deviceLink == null)) {
+      throw ApiException(400, unsupportedReason);
+    }
     if (authorizing) return;
     final generation = _generation;
     final key = _storageKey;
     authorizing = true;
     _problem = '';
+    // 電視: 從這一刻起就能取消 (SDK 還在啟動、代碼還在要的時候也算)
+    final cancel = television ? (_deviceCancel = Completer<void>()) : null;
     _changed();
     try {
       if (!await _ensureSdk()) throw ApiException(503, unsupportedReason);
-      final tokens = await sdk.authorize();
+      final tokens = cancel != null
+          ? await _authorizeWithCode(generation, cancel)
+          : await sdk.authorize();
       var display = '';
       try {
         display = (await sdk.fetchCurrentUser(tokens.accessToken)).name;
@@ -311,14 +365,133 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
       throw ApiException(
           error.httpStatus > 0 ? error.httpStatus : 400, _describe(error));
     } finally {
+      if (cancel != null && identical(_deviceCancel, cancel)) {
+        _deviceCancel = null;
+      }
       authorizing = false;
+      // 授權完 (或失敗) 沒在播: client 跟沒播放時一樣閒置一陣子就關掉,
+      // 不要因為連結過一次就一直留著回呼輪詢
+      if (!_disposed && _effective == null) _armIdle();
       _changed();
     }
   }
 
-  /// 授權視窗還開著的時候放棄
+  /// Android TV: Discord 官方給主機用的 device flow. 伺服器向 Discord 要代碼,
+  /// 電視顯示代碼與 QR 碼, 使用者在手機上授權; 這裡照 Discord 給的間隔問
+  /// 伺服器 (伺服器再去問 Discord), 直到授權、拒絕、過期或使用者取消.
+  Future<DiscordTokens> _authorizeWithCode(
+      int generation, Completer<void> cancel) async {
+    final link = _deviceLink!;
+    bool stale() => cancel.isCompleted || generation != _generation || _disposed;
+    DiscordDeviceCode? code;
+    var approved = false;
+    try {
+      if (stale()) throw ApiException(400, _cancelled);
+      final starting =
+          link.start(_availability?.applicationId ?? '').timeout(_requestTimeout);
+      final DiscordDeviceCode active;
+      try {
+        code = active = await _unlessCancelled(starting, cancel);
+      } on ApiException {
+        if (cancel.isCompleted) {
+          // 取消時代碼還在路上: 等它回來再請伺服器丟掉
+          unawaited(starting
+              .then((orphan) => link.cancel(orphan.id))
+              .catchError((Object _) {}));
+        }
+        rethrow;
+      }
+      if (stale()) throw ApiException(400, _cancelled);
+      deviceCode = active;
+      _changed();
+      final elapsed = Stopwatch()..start();
+      final limit = devicePollUnit * (active.expiresIn + 30);
+      var interval = active.interval;
+      while (true) {
+        await _wait(devicePollUnit * interval, cancel);
+        if (stale()) throw ApiException(400, _cancelled);
+        if (elapsed.elapsed > limit) throw ApiException(408, _codeExpired);
+        final DiscordDevicePoll result;
+        try {
+          result = await _unlessCancelled(
+              link.poll(active.id).timeout(_requestTimeout), cancel);
+        } on ApiException catch (error) {
+          // 伺服器或中間的代理暫時出錯 (5xx): 繼續等, 直到代碼過期
+          if (!stale() && error.statusCode >= 500) continue;
+          rethrow;
+        } on Exception {
+          if (stale()) throw ApiException(400, _cancelled);
+          continue; // 暫時連不上伺服器或逾時: 等到代碼過期為止
+        }
+        // 使用者已經按了取消: 就算剛好授權成功也不連結
+        if (stale()) throw ApiException(400, _cancelled);
+        switch (result.status) {
+          case 'approved' when result.approved:
+            approved = true;
+            return DiscordTokens(
+                accessToken: result.accessToken,
+                refreshToken: result.refreshToken,
+                expiresIn: result.expiresIn,
+                scope: result.scope);
+          case 'pending':
+            if (result.interval > 0) interval = result.interval;
+          case 'expired':
+            throw ApiException(408, _codeExpired);
+          case 'denied':
+            throw ApiException(403, '已在 Discord 拒絕這次授權');
+          case 'failed':
+            throw ApiException(502, 'Discord 拒絕了這次連結，請重新連結。');
+          default:
+            throw ApiException(502, 'Discord 授權失敗，請稍後再試');
+        }
+      }
+    } finally {
+      if (identical(deviceCode, code)) deviceCode = null;
+      // 沒拿到 token 就結束 (取消、過期、出錯): 伺服器上那一份也收掉
+      if (code != null && !approved) {
+        unawaited(link.cancel(code.id).catchError((Object _) {}));
+      }
+    }
+  }
+
+  static const _cancelled = '已取消 Discord 授權';
+  static const _codeExpired = 'Discord 連結代碼已過期，請重新連結。';
+
+  /// 跟伺服器的單一次往返最多等這麼久 (斷線時 TCP 可能很久才放棄)
+  static const _requestTimeout = Duration(seconds: 30);
+
+  /// 取消時不必等手上的請求回來
+  static Future<T> _unlessCancelled<T>(Future<T> work, Completer<void> cancel) =>
+      Future.any<T>([
+        work,
+        cancel.future.then<T>((_) => throw ApiException(400, _cancelled)),
+      ]);
+
+  static Future<void> _wait(Duration delay, Completer<void> cancel) {
+    final done = Completer<void>();
+    final timer = Timer(delay, () {
+      if (!done.isCompleted) done.complete();
+    });
+    unawaited(cancel.future.then((_) {
+      timer.cancel();
+      if (!done.isCompleted) done.complete();
+    }));
+    return done.future;
+  }
+
+  void _abortDeviceFlow() {
+    final cancel = _deviceCancel;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+  }
+
+  /// 授權視窗還開著 (或電視上的代碼還在等) 的時候放棄
   Future<void> cancelAuthorize() async {
-    if (!authorizing || !_sdkReady) return;
+    if (!authorizing) return;
+    if (_deviceCancel != null) {
+      _abortDeviceFlow();
+      return;
+    }
+    if (!_sdkReady) return;
     try {
       await sdk.abortAuthorize();
     } on DiscordSdkException {
@@ -846,6 +1019,7 @@ class DiscordPresence extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     _disposed = true;
+    _abortDeviceFlow();
     ++_generation;
     _stopFollowingCast();
     _cancelTimers();

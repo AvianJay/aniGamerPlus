@@ -112,7 +112,6 @@ public class DiscordSocialSdkPlugin implements FlutterPlugin, ActivityAware,
 
     private void attach(Activity value) {
         activity = value;
-        if (television()) return;
         try {
             // Loads libdiscord_partner_sdk.so and hands the SDK an Activity for the
             // authorization flow, as the official Android setup requires.
@@ -167,6 +166,12 @@ public class DiscordSocialSdkPlugin implements FlutterPlugin, ActivityAware,
         }
         switch (call.method) {
             case "authorize": {
+                // Android TV links through the OAuth2 device flow (the app's server
+                // requests the code); the browser / Discord-app flow is phone-only.
+                if (television()) {
+                    result.error("unavailable", "television", null);
+                    return;
+                }
                 if (authorizeRequest != 0) {
                     result.error("busy", "Authorization is already in progress", null);
                     return;
@@ -242,9 +247,7 @@ public class DiscordSocialSdkPlugin implements FlutterPlugin, ActivityAware,
         Map<String, Object> value = new HashMap<>();
         String id = applicationId();
         String reason = "";
-        if (television()) {
-            reason = "television";
-        } else if (id.isEmpty()) {
+        if (id.isEmpty()) {
             reason = "no_application_id";
         } else if (!loadError.isEmpty()) {
             reason = "load_failed";

@@ -506,3 +506,80 @@ class TaskProgress {
         rate: HlsStatus._d(json['rate']),
       );
 }
+
+/// Android TV 連結 Discord: 伺服器向 Discord 要到的代碼 (POST /discord/device/start).
+/// device_code 留在伺服器, 這裡只有給使用者看的部分.
+class DiscordDeviceCode {
+  const DiscordDeviceCode({
+    required this.id,
+    required this.userCode,
+    required this.verificationUri,
+    required this.verificationUriComplete,
+    required this.expiresIn,
+    required this.interval,
+  });
+
+  /// 伺服器上這一次連結的代號 (之後輪詢、取消用)
+  final String id;
+  final String userCode;
+
+  /// https://discord.com/activate
+  final String verificationUri;
+
+  /// 帶著代碼的網址, 放進 QR 碼
+  final String verificationUriComplete;
+  final int expiresIn;
+  final int interval;
+
+  static DiscordDeviceCode? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final id = _s(json['id']);
+    final code = _s(json['user_code']);
+    final uri = _s(json['verification_uri']);
+    final complete = _s(json['verification_uri_complete']);
+    bool discord(String value) => value.startsWith('https://discord.com/');
+    if (id.isEmpty || code.isEmpty || !discord(uri) || !discord(complete)) {
+      return null;
+    }
+    final expiresIn = _i(json['expires_in']);
+    final interval = _i(json['interval']);
+    return DiscordDeviceCode(
+        id: id,
+        userCode: code,
+        verificationUri: uri,
+        verificationUriComplete: complete,
+        expiresIn: expiresIn > 0 ? expiresIn : 300,
+        interval: interval > 0 ? interval : 5);
+  }
+}
+
+/// 輪詢的結果 (POST /discord/device/poll): pending / approved / expired / denied.
+class DiscordDevicePoll {
+  const DiscordDevicePoll(this.status,
+      {this.interval = 0,
+      this.accessToken = '',
+      this.refreshToken = '',
+      this.expiresIn = 0,
+      this.scope = ''});
+
+  final String status;
+  final int interval;
+  final String accessToken, refreshToken, scope;
+  final int expiresIn;
+
+  bool get approved => status == 'approved' && accessToken.isNotEmpty;
+
+  factory DiscordDevicePoll.fromJson(Object? json) {
+    if (json is! Map) return const DiscordDevicePoll('invalid');
+    return DiscordDevicePoll(_s(json['status']),
+        interval: _i(json['interval']),
+        accessToken: _s(json['access_token']),
+        refreshToken: _s(json['refresh_token']),
+        expiresIn: _i(json['expires_in']),
+        scope: _s(json['scope']));
+  }
+
+  /// 不把 token 印進記錄
+  @override
+  String toString() => 'DiscordDevicePoll($status)';
+}

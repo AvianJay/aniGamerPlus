@@ -3,6 +3,7 @@
 import 'dart:async';
 
 import 'package:agp_mobile/src/api/client.dart';
+import 'package:agp_mobile/src/api/models.dart';
 import 'package:agp_mobile/src/state/cast.dart';
 import 'package:agp_mobile/src/state/discord_presence.dart';
 import 'package:agp_mobile/src/state/prefs.dart';
@@ -10,6 +11,8 @@ import 'package:discord_social_sdk/discord_social_sdk.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<void> until(bool Function() condition, {String what = 'condition'}) async {
@@ -56,6 +59,7 @@ class FakeSdk implements DiscordSdkApi {
   final updateErrors = <Object>[];
   bool autoReady = true;
   Completer<void>? shutdownGate;
+  Completer<void>? initializeGate;
 
   void emit(DiscordSdkEvent event) => _events.add(event);
   void status(DiscordClientStatus status,
@@ -72,6 +76,8 @@ class FakeSdk implements DiscordSdkApi {
   Future<void> initialize() async {
     initializes++;
     log.add('initialize');
+    final gate = initializeGate;
+    if (gate != null) await gate.future;
   }
 
   @override
@@ -147,6 +153,56 @@ class FakeSdk implements DiscordSdkApi {
   }
 }
 
+/// Android TV: 伺服器代辦的 device flow, 換成照劇本回答的假的
+class FakeDeviceLink implements DiscordDeviceLink {
+  final log = <String>[];
+
+  /// 依序回答的輪詢結果 (DiscordDevicePoll 或要丟出的例外); 用完就一直 pending
+  final polls = <Object>[];
+  Object? startError;
+  Completer<void>? startGate;
+  Completer<DiscordDevicePoll>? hangingPoll;
+  String applicationId = '';
+  DiscordDeviceCode code = const DiscordDeviceCode(
+      id: 'session-1',
+      userCode: 'ABCD1234',
+      verificationUri: 'https://discord.com/activate',
+      verificationUriComplete:
+          'https://discord.com/activate?user_code=ABCD1234',
+      expiresIn: 300,
+      interval: 5);
+
+  @override
+  Future<DiscordDeviceCode> start(String applicationId) async {
+    log.add('start');
+    this.applicationId = applicationId;
+    final gate = startGate;
+    if (gate != null) await gate.future;
+    if (startError != null) throw startError!;
+    return code;
+  }
+
+  @override
+  Future<DiscordDevicePoll> poll(String id) async {
+    log.add('poll $id');
+    final hanging = hangingPoll;
+    if (hanging != null) return hanging.future;
+    if (polls.isEmpty) return const DiscordDevicePoll('pending', interval: 5);
+    final next = polls.removeAt(0);
+    if (next is DiscordDevicePoll) return next;
+    throw next;
+  }
+
+  @override
+  Future<void> cancel(String id) async => log.add('cancel $id');
+}
+
+DiscordDevicePoll approvedPoll(String tag) => DiscordDevicePoll('approved',
+    accessToken: 'access-$tag',
+    refreshToken: 'refresh-$tag',
+    expiresIn: 604800,
+    scope: 'openid sdk.social_layer_presence');
+
 /// CastController 的 notifyListeners 是 protected; 測試自己推一下
 class TestCast extends CastController {
   void changed() => notifyListeners();
@@ -164,7 +220,9 @@ void main() {
   Future<DiscordPresence> make(
       {Map<String, String> stored = const {},
       Map<String, Object> preferences = const {},
-      bool supported = true}) async {
+      bool supported = true,
+      bool television = false,
+      DiscordDeviceLink? deviceLink}) async {
     SharedPreferences.setMockInitialValues({});
     FlutterSecureStorage.setMockInitialValues(Map.of(stored));
     // Prefs 是整個行程共用的一份: 每個測試自己把 Discord 相關的值設回來
@@ -177,7 +235,10 @@ void main() {
     final presence = DiscordPresence(prefs,
         storage: storage,
         sdk: sdk,
+        deviceLink: deviceLink,
         platformSupported: supported,
+        television: television,
+        devicePollUnit: const Duration(milliseconds: 2),
         clock: () => now,
         clearLegacyWebData: () async => webDataCleared++,
         updateInterval: const Duration(milliseconds: 40),
@@ -429,17 +490,287 @@ void main() {
       expect(await presence.licenseNotices(), isNull);
     });
 
-    test('Android TV availability disables the feature with an explanation',
-        () async {
-      sdk.availabilityValue =
-          const DiscordSdkAvailability(supported: false, reason: 'television');
-      final presence = await make();
+    test('a TV build without the server link is unsupported', () async {
+      final presence = await make(television: true);
       await presence.useAccount('http://server', 'alice');
-      await presence.prepare();
       expect(presence.supported, isFalse);
-      expect(presence.status, contains('Android TV'));
+      expect(presence.status, contains('電視'));
       await expectLater(presence.authorize(), throwsA(isA<ApiException>()));
       expect(sdk.initializes, 0);
+    });
+  });
+
+  group('Android TV device flow', () {
+    Future<(DiscordPresence, FakeDeviceLink)> tv() async {
+      final link = FakeDeviceLink();
+      final presence = await make(
+          television: true,
+          deviceLink: link,
+          preferences: {'agp-discord-presence': true});
+      await presence.useAccount('http://server', 'alice');
+      return (presence, link);
+    }
+
+    Matcher apiError(String text) => throwsA(
+        isA<ApiException>().having((e) => e.message, 'message', contains(text)));
+
+    test('shows the code, polls the server and hands the token to the SDK',
+        () async {
+      final (presence, link) = await tv();
+      expect(presence.supported, isTrue);
+      link.polls.addAll([
+        const DiscordDevicePoll('pending', interval: 5),
+        const DiscordDevicePoll('pending', interval: 10),
+        approvedPoll('tv'),
+      ]);
+      final linking = presence.authorize();
+      await until(() => presence.deviceCode != null, what: 'device code');
+      expect(presence.authorizing, isTrue);
+      expect(presence.deviceCode!.userCode, 'ABCD1234');
+      expect(presence.status, contains('手機'));
+      await linking;
+      // The app's own application ID goes to the server; the browser flow is
+      // never used on TV.
+      expect(link.applicationId, '1555902211140231211');
+      expect(sdk.log, isNot(contains('authorize')));
+      expect(link.log.where((e) => e.startsWith('poll')), hasLength(3));
+      expect(link.log, isNot(contains('cancel session-1')));
+      expect(presence.deviceCode, isNull);
+      expect(presence.authorizing, isFalse);
+      expect(presence.linked, isTrue);
+      expect(presence.name, 'Tester-access-tv');
+      final saved = await storage.readAll();
+      expect(saved.keys.single, startsWith('agp-discord-oauth-v1-'));
+      expect(saved.values.single, contains('access-tv'));
+      // UpdateToken + Connect happen when something plays, as on phones.
+      play(presence);
+      await until(() => sdk.connects.contains('access-tv'), what: 'connect');
+      await until(() => sdk.activities.isNotEmpty, what: 'presence');
+    });
+
+    test('cancel stops polling and drops the code on the server', () async {
+      final (presence, link) = await tv();
+      final linking = presence.authorize();
+      await until(() => presence.deviceCode != null, what: 'device code');
+      await presence.cancelAuthorize();
+      await expectLater(linking, apiError('取消'));
+      expect(link.log, contains('cancel session-1'));
+      expect(presence.deviceCode, isNull);
+      expect(presence.authorizing, isFalse);
+      expect(presence.linked, isFalse);
+      final polls = link.log.where((e) => e.startsWith('poll')).length;
+      await settle(40);
+      expect(link.log.where((e) => e.startsWith('poll')).length, polls);
+    });
+
+    test('cancel while the code is still being requested', () async {
+      final (presence, link) = await tv();
+      link.startGate = Completer<void>();
+      final linking = presence.authorize();
+      await until(() => link.log.contains('start'), what: 'start');
+      expect(presence.status, contains('代碼'));
+      final aborted = expectLater(linking, apiError('取消'));
+      await presence.cancelAuthorize();
+      // Cancel does not wait for the server to answer.
+      await aborted;
+      expect(presence.authorizing, isFalse);
+      link.startGate!.complete();
+      // The code that arrives afterwards is dropped on the server too.
+      await until(() => link.log.contains('cancel session-1'),
+          what: 'late cancel');
+      expect(link.log.where((e) => e.startsWith('poll')), isEmpty);
+    });
+
+    test('cancel does not wait for a poll in flight, and a late approval is '
+        'ignored', () async {
+      final (presence, link) = await tv();
+      final hanging = link.hangingPoll = Completer<DiscordDevicePoll>();
+      final linking = presence.authorize();
+      await until(() => link.log.contains('poll session-1'), what: 'poll');
+      final aborted = expectLater(linking, apiError('取消'));
+      await presence.cancelAuthorize();
+      await aborted;
+      expect(presence.authorizing, isFalse);
+      hanging.complete(approvedPoll('late'));
+      await settle(20);
+      expect(presence.linked, isFalse);
+      expect(await storage.readAll(), isEmpty);
+    });
+
+    test('cancel while the SDK is still starting', () async {
+      final (presence, link) = await tv();
+      sdk.initializeGate = Completer<void>();
+      final linking = presence.authorize();
+      await until(() => sdk.log.contains('initialize'), what: 'initialize');
+      await presence.cancelAuthorize();
+      sdk.initializeGate!.complete();
+      await expectLater(linking, apiError('取消'));
+      expect(link.log, isEmpty);
+      expect(sdk.log, isNot(contains('abortAuthorize')));
+    });
+
+    test('expired and denied codes end with a clear message', () async {
+      final (presence, link) = await tv();
+      link.polls.add(const DiscordDevicePoll('expired'));
+      await expectLater(presence.authorize(), apiError('過期'));
+      link.polls.add(const DiscordDevicePoll('denied'));
+      await expectLater(presence.authorize(), apiError('拒絕'));
+      expect(presence.linked, isFalse);
+      expect(presence.authorizing, isFalse);
+    });
+
+    test('the code also expires locally if the server keeps saying pending',
+        () async {
+      final (presence, link) = await tv();
+      link.code = const DiscordDeviceCode(
+          id: 'session-2',
+          userCode: 'WXYZ9876',
+          verificationUri: 'https://discord.com/activate',
+          verificationUriComplete:
+              'https://discord.com/activate?user_code=WXYZ9876',
+          expiresIn: 1,
+          interval: 5);
+      await expectLater(presence.authorize(), apiError('過期'));
+      expect(link.log, contains('cancel session-2'));
+    });
+
+    test('transient server trouble keeps waiting; a Discord rejection stops',
+        () async {
+      final (presence, link) = await tv();
+      link.polls.addAll([
+        ApiException(500, 'boom'),
+        ApiException(502, 'proxy restarting'),
+        TimeoutException('slow'),
+        approvedPoll('late'),
+      ]);
+      await presence.authorize();
+      expect(presence.linked, isTrue);
+
+      await presence.unlink();
+      link.polls.add(const DiscordDevicePoll('failed'));
+      await expectLater(presence.authorize(), apiError('Discord 拒絕'));
+      expect(presence.linked, isFalse);
+    });
+
+    test('a server error on start is reported and nothing is left behind',
+        () async {
+      final (presence, link) = await tv();
+      link.startError = ApiException(401, '請先登入 aniGamerPlus 帳號。');
+      await expectLater(presence.authorize(), apiError('請先登入'));
+      expect(link.log, ['start']);
+      expect(presence.authorizing, isFalse);
+    });
+
+    test('switching accounts aborts the code and keeps nothing', () async {
+      final (presence, link) = await tv();
+      final linking = presence.authorize();
+      await until(() => presence.deviceCode != null, what: 'device code');
+      final aborted = expectLater(linking, apiError('取消'));
+      await presence.useAccount('http://server', 'bob');
+      await aborted;
+      expect(link.log, contains('cancel session-1'));
+      expect(presence.linked, isFalse);
+      expect(await storage.readAll(), isEmpty);
+    });
+
+    test('linking without playing lets the SDK client go idle', () async {
+      final (presence, link) = await tv();
+      link.polls.add(approvedPoll('idle'));
+      await presence.authorize();
+      expect(sdk.shutdowns, 0);
+      await until(() => sdk.shutdowns == 1, what: 'idle shutdown');
+      expect(presence.linked, isTrue);
+      expect(sdk.connects, isEmpty);
+    });
+
+    test('re-linking on TV replaces the client like on phones', () async {
+      final (presence, link) = await tv();
+      link.polls.add(approvedPoll('one'));
+      await presence.authorize();
+      play(presence);
+      await until(() => sdk.connects.contains('access-one'), what: 'first');
+      link.polls.add(approvedPoll('two'));
+      await presence.authorize();
+      await until(() => sdk.connects.contains('access-two'), what: 'second');
+      expect(sdk.shutdowns, greaterThanOrEqualTo(1));
+    });
+  });
+
+  group('Device flow API', () {
+    test('parses codes and polls without exposing tokens', () {
+      expect(
+          DiscordDeviceCode.fromJson({
+            'id': 'x' * 43,
+            'user_code': 'ABCD1234',
+            'verification_uri': 'https://discord.com/activate',
+            'verification_uri_complete':
+                'https://discord.com/activate?user_code=ABCD1234',
+            'expires_in': 300,
+            'interval': 5,
+          })?.userCode,
+          'ABCD1234');
+      expect(
+          DiscordDeviceCode.fromJson({
+            'id': 'x',
+            'user_code': 'ABCD1234',
+            'verification_uri': 'https://evil.example/activate',
+            'verification_uri_complete': 'https://evil.example/a',
+          }),
+          isNull);
+      final poll = DiscordDevicePoll.fromJson({
+        'status': 'approved',
+        'access_token': 'secret-access',
+        'refresh_token': 'secret-refresh',
+        'expires_in': 604800,
+      });
+      expect(poll.approved, isTrue);
+      expect(poll.toString(), isNot(contains('secret')));
+      expect(DiscordDevicePoll.fromJson('nope').status, 'invalid');
+    });
+
+    test('client talks to /discord/device/* with the login cookie', () async {
+      final requests = <http.Request>[];
+      final client = AgpClient(
+          baseUrl: 'http://server',
+          token: 'session',
+          httpClient: MockClient((request) async {
+            requests.add(request);
+            switch (request.url.path) {
+              case '/discord/device/start':
+                return http.Response(
+                    '{"id":"${'s' * 43}","user_code":"ABCD1234",'
+                    '"verification_uri":"https://discord.com/activate",'
+                    '"verification_uri_complete":"https://discord.com/activate?user_code=ABCD1234",'
+                    '"expires_in":300,"interval":5}',
+                    200);
+              case '/discord/device/poll':
+                return http.Response('{"status":"pending","interval":10}', 200);
+              default:
+                return http.Response('{"status":"cancelled"}', 200);
+            }
+          }));
+      final code = await client.discordDeviceStart('1555902211140231211');
+      expect(code.interval, 5);
+      expect((await client.discordDevicePoll(code.id)).interval, 10);
+      await client.discordDeviceCancel(code.id);
+      expect(requests.map((r) => '${r.method} ${r.url.path}'), [
+        'POST /discord/device/start',
+        'POST /discord/device/poll',
+        'POST /discord/device/cancel',
+      ]);
+      expect(requests.first.headers['Cookie'], 'token=session');
+      expect(requests.first.body, contains('1555902211140231211'));
+    });
+
+    test('an old server without the route gets an upgrade hint', () async {
+      final client = AgpClient(
+          baseUrl: 'http://server',
+          httpClient: MockClient(
+              (request) async => http.Response('{"detail":"Not Found"}', 404)));
+      await expectLater(
+          client.discordDeviceStart('1555902211140231211'),
+          throwsA(isA<ApiException>()
+              .having((e) => e.message, 'message', contains('更新伺服器'))));
     });
   });
 

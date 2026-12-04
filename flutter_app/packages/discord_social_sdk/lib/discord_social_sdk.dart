@@ -62,8 +62,8 @@ class DiscordSdkAvailability {
     this.sdkVersion = '',
   });
 
-  /// `television`, `no_application_id`, `load_failed`, `unsupported_platform`
-  /// or `missing_plugin` when [supported] is false.
+  /// `no_application_id`, `load_failed`, `unsupported_platform` or
+  /// `missing_plugin` when [supported] is false.
   final bool supported;
   final String reason;
   final String applicationId;

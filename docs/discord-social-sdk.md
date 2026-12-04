@@ -2,6 +2,8 @@
 
 Flutter App 的「Discord 播放動態」改用 Discord 官方的 **Discord Social SDK 1.11.24259**：
 使用者用 Discord 官方 OAuth2 授權連結帳號，App 透過 SDK 顯示「正在觀看」動態。
+手機與平板用 SDK 的 `Client::Authorize`；Android TV 用 Discord 官方給主機的
+OAuth2 device flow，由 aniGamerPlus 伺服器代為向 Discord 取得代碼與 token（見第 8 節）。
 
 舊版的非官方實作已全部移除，也沒有保留為備援：Discord 使用者 token、WebView 登入與 token 擷取、
 Gateway WebSocket（IDENTIFY / RESUME / HEARTBEAT / OP 3）、非官方外部圖片 API、
@@ -21,7 +23,8 @@ Embedded App SDK，功能保持不變。
 | `…/sdk.lock.json` | 釘選版本、壓縮檔與每個 SDK 檔案的 SHA-256 |
 | `flutter_app/tool/discord_social_sdk.py` | 下載／安裝／驗證 SDK（本機開發與 CI 共用） |
 | `flutter_app/lib/src/state/discord_playback.dart` | 播放狀態 → Rich Presence 內容的轉換 |
-| `flutter_app/lib/src/state/discord_presence.dart` | 授權、token、連線、更新節流、生命週期 |
+| `flutter_app/lib/src/state/discord_presence.dart` | 授權（含 Android TV 的 device flow）、token、連線、更新節流、生命週期 |
+| `Dashboard/discord_device.py` | Android TV 連結用的伺服器端點 `/discord/device/{start,poll,cancel}` |
 
 外掛在 `packages/` 底下，`tool/prepare_platforms.sh` 重新產生 `android/`、`ios/` 時不會被覆蓋；
 平台設定（回呼 scheme、移除語音權限等）由同一支腳本每次重新套用。
@@ -51,6 +54,23 @@ SDK client 存在時，主執行緒每 100 ms 呼叫一次 `RunCallbacks()`；�
 
 App 要求的權限只有 SDK 的預設播放動態權限 `openid sdk.social_layer_presence`
 （`Client::GetDefaultPresenceScopes()`），**不**要求 `activities.write`。
+
+Android TV 的 device flow 不需要額外的 Redirect，也不需要 Client Secret：它同樣依賴上面第 3 步的
+**Public Client**。2026-12-04 以應用程式 ID `1555902211140231211` 實測
+`POST https://discord.com/api/v10/oauth2/device/authorize`（`client_id` 放在表單內、不帶 secret、
+`scope=openid sdk.social_layer_presence`）回傳 200 與 `device_code`、`user_code`、
+`verification_uri`（`https://discord.com/activate`）、`verification_uri_complete`、
+`expires_in: 300`、`interval: 5`；接著以同一個 `device_code` 呼叫 `/oauth2/token`
+（`grant_type=urn:ietf:params:oauth:grant-type:device_code`）回傳 `authorization_pending`，
+表示這個 Application 可以用 public client 走完 device flow。
+同一天也用 `Dashboard/discord_device.py` 本身的 `start` / `poll` 以真實 Discord 帳號走完一次：
+使用者在 `discord.com/activate` 核准後，伺服器拿到 Bearer token（`expires_in: 604800`、附 refresh token），
+伺服器上的代碼隨即清除；以官方 `GET /oauth2/@me` 檢查回傳 200，application 為 `1555902211140231211`。
+Discord 把要求的 `sdk.social_layer_presence` 展開成
+`openid identify sdk.social_layer_presence applications.commands rpc.activities.write`
+（SDK 的預設 presence 範圍本來就會展開；沒有 `activities.write`），手機的 `Client::Authorize` 要求的是同一組範圍。
+Discord 文件的主機流程範例使用 Client ID + Secret 的 Basic 驗證，那是給 confidential client 的寫法；
+本專案沒有 secret，若日後改成 confidential client，secret 只能放在伺服器設定，不可進 App。
 
 ### 換成自己的應用程式 ID
 
@@ -261,9 +281,25 @@ flutter run
 
 「我的 → App 偏好設定 → Discord 播放動態」：
 
-- **連結 Discord**：`Client::Authorize`（PKCE），有 Discord App 時在 App 內授權，
+- **連結 Discord**（手機、平板）：`Client::Authorize`（PKCE），有 Discord App 時在 App 內授權，
   沒有時開瀏覽器。取消、逾時、網路錯誤與拒絕授權都會顯示對應訊息，不會留下半套狀態。
   等待授權時設定頁會出現「取消授權」（例如跳到 Discord App 後沒有回來）。
+- **連結 Discord**（Android TV）：依 Discord〈Account Linking on Consoles〉的 device flow：
+  1. App 呼叫目前登入的 aniGamerPlus 伺服器 `POST /discord/device/start`（帶 App 的應用程式 ID）。
+     伺服器以 public client 呼叫 Discord `POST /oauth2/device/authorize`，範圍固定為
+     `openid sdk.social_layer_presence`，只回傳 `user_code` 與 `discord.com/activate` 網址；
+     `device_code` 留在伺服器。
+  2. 電視顯示 QR 碼（`verification_uri_complete`）與代碼，使用者用手機掃描，或在任何裝置開啟
+     `discord.com/activate` 輸入代碼並按下授權。
+  3. App 依 Discord 給的 `interval` 呼叫 `POST /discord/device/poll`；伺服器照同樣的間隔向
+     Discord `/oauth2/token` 交換，處理 `authorization_pending`、`slow_down`（間隔加 5 秒）、
+     `429 Retry-After`、`expired_token`、`access_denied`。授權成功時 token 只在那一次回應交給電視，
+     伺服器不寫入檔案、不記錄、不保留。
+  4. App 把 access token 交給 SDK（`Client::UpdateToken` + `Client::Connect`，與手機相同），
+     之後的更新、撤銷、帳號隔離都和手機一樣在裝置上進行。
+  設定頁在等待時顯示 QR 碼、代碼與「取消授權」；取消、過期（5 分鐘）、拒絕、換帳號或登出都會結束
+  這次連結並通知伺服器丟掉代碼。取消會立刻生效，不等手上的請求回來；取消後才到的授權結果也不會連結。
+  伺服器暫時連不上（每次請求最多等 30 秒）或回傳 5xx 時會繼續等，直到代碼過期。
 - token 依「伺服器 + 帳號」分開保存；切換伺服器、登出或換帳號時，SDK 會先清除動態並關閉，
   再載入該帳號自己的連結。授權途中換了帳號時，結果只會存到發起授權的帳號底下，目前的帳號需要自己連結。
 - **重新授權**（例如換一個 Discord 帳號）：先清除舊連線上的動態並關閉 SDK client，再用新 token 重新連線。
@@ -299,6 +335,15 @@ flutter run
 - **手機上**：第一次執行新版本時，刪除舊版存在安全儲存區的 Discord 登入資料（只刪除、不讀取使用），
   並刪除舊版 WebView 登入留下的資料目錄，設定頁會提示「播放動態已改用 Discord 官方授權，
   舊的登入已移除，請重新連結」。舊的使用者 token 不會被轉換或交給 SDK。
+- **自架伺服器（Android TV 連結）**：`config.json` 的 `dashboard.discord_social_sdk.application_ids`
+  列出允許電視用 device flow 連結的應用程式 ID（預設 `["1555902211140231211"]`，設定檔版本 18.6
+  會自動補上）；換成自己的應用程式 ID 建置 App 時要一併加入，設成空陣列則停用。
+  開啟 `user_control` 時端點要求登入，每個帳號同時只有一個等待中的代碼；未開啟時以連線位址區分
+  （經反向代理時所有電視看起來是同一個位址，同一時間只能有一台在連結）。
+  每個帳號（或位址）5 秒內只能開始一次，全伺服器最多 64 個等待中的代碼。端點只接受
+  `Content-Type: application/json`（跨站表單送不出這種請求）。Discord 明確拒絕時，輪詢回傳
+  `200 {"status": "failed"}`；5xx 一律代表伺服器或代理暫時出錯，電視會繼續等到代碼過期。
+  狀態只存在記憶體，請以單一 worker 執行 Dashboard（與 Discord Activity 相同）。
 - **自架伺服器**：`userdata.json` 中舊版以帳號密碼加密的 `discord_presence` 欄位，會在伺服器
   第一次載入使用者資料時刪除並寫回檔案。伺服器沒有密碼，無法也不應解密或轉換這些資料。
   `/user/discord`（GET / PUT / DELETE）改為回傳 `410 Gone` 與更新 App 的說明，不讀取請求內容，
@@ -308,9 +353,12 @@ flutter run
 
 ## 10. 限制
 
-- **Android TV 不支援**：SDK 的裝置授權流程（`GetTokenFromDevice`）不會把使用者代碼交給 App，
-  `OpenAuthorizeDeviceScreen` 需要 Discord 用戶端或遊戲後端配合；電視上也沒有 Discord App 可以
-  處理一般授權。電視版會隱藏操作並說明原因，也不再接收手機傳來的登入資料。電視播放時不顯示動態。
+- **Android TV 需要更新伺服器**：電視連結依賴伺服器的 `/discord/device/*`；舊版伺服器會顯示
+  「請先更新伺服器」。token 會經由電視與伺服器之間的連線傳送一次，伺服器若只用 `http://`，
+  這一次傳送在區網上是明文（與該連線上的登入 cookie 相同），建議以 HTTPS 提供 Dashboard。
+  電視之間不會互傳登入資料，手機傳送到電視的舊功能也沒有恢復。
+- **Android TV 的 App 端尚未實機驗收**：伺服器端已用真實帳號走完（見第 2 節），但電視上
+  「顯示代碼 → `UpdateToken` + `Connect` → 顯示動態」需要在電視上以真實 Discord 帳號驗收。
 - **iOS 15.0.x**：App 的最低版本維持 iOS 15.0（與既有設定相同，未為此提高）；
   Discord 官方支援 iOS 15.1 以上，15.0.x 屬未經 Discord 驗證的版本。
 - **iOS 模擬器**：SDK 只有 arm64 模擬器 slice，Intel Mac 的模擬器無法使用。
@@ -325,7 +373,8 @@ flutter run
 
 | 測試 | 內容 |
 | --- | --- |
-| `flutter_app/test/discord_presence_test.dart` | 動態內容、授權狀態、取消／失敗、token 更新與撤銷、帳號隔離、暫停／繼續／跳轉／換集、清除時機、Chromecast、重新連線、限流、舊資料清除、不支援的平台 |
+| `flutter_app/test/discord_presence_test.dart` | 動態內容、授權狀態、取消／失敗、token 更新與撤銷、帳號隔離、暫停／繼續／跳轉／換集、清除時機、Chromecast、重新連線、限流、舊資料清除、不支援的平台；Android TV device flow 的代碼顯示、輪詢間隔、取消、過期、拒絕、暫時錯誤、換帳號、API client |
+| `tests/test_discord_device.py` | 伺服器 device flow：不外洩 `device_code`、固定範圍、應用程式 ID 白名單、登入要求、輪詢間隔／`slow_down`／`Retry-After`、token 只交出一次且不寫入記錄、帳號隔離、取消、格式檢查、設定檔升級 |
 | `flutter_app/test/discord_social_sdk_channel_test.dart` | 外掛通道的編碼、解碼、錯誤對應、缺少外掛 |
 | `flutter_app/test/tv_remote_test.dart` | 電視遙控不再傳送或接收 Discord 資料 |
 | `tests/test_discord_presence.py` | 伺服器清除舊密文、`/user/discord` 回傳 410 |
@@ -334,3 +383,4 @@ flutter run
 
 建議的實機驗收：在 Android 手機（有／沒有 Discord App 各一次）與 iPhone 上連結、播放、暫停、
 跳轉、換集、投放、子母畫面、離開播放頁、關閉開關、中斷連結，並以另一台裝置的 Discord 觀察動態。
+Android TV：連到已更新的伺服器，掃描 QR 碼授權、播放後確認動態，再試取消、讓代碼過期與在 Discord 拒絕。

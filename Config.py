@@ -55,7 +55,7 @@ sn_list_path = os.path.join(working_dir, 'sn_list.txt')
 cookie_path = os.path.join(working_dir, 'cookie.txt')
 logs_dir = os.path.join(working_dir, 'logs')
 aniGamerPlus_version = 'v25.2'
-latest_config_version = 18.5
+latest_config_version = 18.6
 latest_database_version = 2.0
 cookie = None
 max_multi_thread = 5
@@ -271,6 +271,11 @@ def __init_settings():
                         'client_id': '',
                         'client_secret': '',
                         'bot_token': '',
+                    },
+                    # Android TV 連結 Discord (OAuth2 device flow) 時允許的
+                    # App 內 Discord Social SDK 應用程式 ID; 不需要任何 secret
+                    'discord_social_sdk': {
+                        'application_ids': ['1555902211140231211'],
                     },
                     'user_control': {
                         'enabled': False,
@@ -591,6 +596,10 @@ def __update_settings(old_settings):  # 升级配置文件
     if isinstance(activity, dict):
         for key in ('client_id', 'client_secret', 'bot_token'):
             activity.setdefault(key, '')
+
+    social = new_settings['dashboard'].setdefault('discord_social_sdk', {})
+    if isinstance(social, dict):
+        social.setdefault('application_ids', ['1555902211140231211'])
 
     if 'command_console' not in new_settings.keys():
         new_settings['command_console'] = False

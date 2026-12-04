@@ -59,7 +59,8 @@ class AppState extends ChangeNotifier {
 
   final Prefs prefs;
   final AgpClient client;
-  late final DiscordPresence discord = DiscordPresence(prefs);
+  late final DiscordPresence discord =
+      DiscordPresence(prefs, deviceLink: ServerDiscordDeviceLink(client));
   late final DownloadStore downloads;
   late final DownloadNetwork downloadNetwork;
   late final DownloadBackground downloadBackground;

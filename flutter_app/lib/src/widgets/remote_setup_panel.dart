@@ -7,10 +7,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:qr/qr.dart';
-
 import '../state/remote_setup.dart';
 import '../theme.dart';
+import 'qr_code.dart';
 
 class RemoteSetupPanel extends StatefulWidget {
   const RemoteSetupPanel({
@@ -39,7 +38,6 @@ class RemoteSetupPanel extends StatefulWidget {
 
 class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
   RemoteSetupServer? _server;
-  QrImage? _qr;
   String _startError = '';
 
   @override
@@ -55,7 +53,7 @@ class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
       initialServer: widget.initialServer,
     );
     try {
-      final url = await server.start(host: widget.host);
+      await server.start(host: widget.host);
       if (!mounted) {
         unawaited(server.close());
         server.dispose();
@@ -65,10 +63,6 @@ class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
       setState(() {
         _server = server;
         _startError = '';
-        _qr = QrImage(QrCode.fromData(
-          data: url.toString(),
-          errorCorrectLevel: QrErrorCorrectLevel.M,
-        ));
       });
     } catch (error) {
       unawaited(server.close());
@@ -98,7 +92,6 @@ class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final server = _server;
-    final qr = _qr;
 
     final Widget body;
     if (_startError.isNotEmpty) {
@@ -118,7 +111,7 @@ class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
           ),
         ],
       );
-    } else if (server == null || qr == null) {
+    } else if (server == null) {
       body = const Padding(
         padding: EdgeInsets.all(40),
         child: CircularProgressIndicator(),
@@ -127,20 +120,10 @@ class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
       body = Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Semantics(
-            label: '設定用的 QR 碼',
-            image: true,
-            child: Container(
-              key: const ValueKey('remote-setup-qr'),
-              width: 212,
-              height: 212,
-              decoration: BoxDecoration(
-                // 深色主題下也得是白底黑碼, 不然有些相機認不出來
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(kRadiusSmall),
-              ),
-              child: CustomPaint(painter: _QrPainter(qr)),
-            ),
+          QrCodeView(
+            key: const ValueKey('remote-setup-qr'),
+            data: server.url.toString(),
+            semanticLabel: '設定用的 QR 碼',
           ),
           const SizedBox(height: 12),
           SelectableText(
@@ -248,39 +231,4 @@ class _RemoteSetupPanelState extends State<RemoteSetupPanel> {
       ],
     );
   }
-}
-
-class _QrPainter extends CustomPainter {
-  _QrPainter(this.image);
-
-  final QrImage image;
-
-  /// 四周留白四格 —— 規格要的, 少了相機常常對不到焦
-  static const int _quiet = 4;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final count = image.moduleCount + _quiet * 2;
-    final cell = size.shortestSide / count;
-    final paint = Paint()
-      ..color = Colors.black
-      // 關掉反鋸齒, 相鄰的格子之間才不會透出一條細白線
-      ..isAntiAlias = false;
-    final path = Path();
-    for (var row = 0; row < image.moduleCount; row++) {
-      for (var col = 0; col < image.moduleCount; col++) {
-        if (!image.isDark(row, col)) continue;
-        path.addRect(Rect.fromLTWH(
-          (col + _quiet) * cell,
-          (row + _quiet) * cell,
-          cell + 0.5,
-          cell + 0.5,
-        ));
-      }
-    }
-    canvas.drawPath(path, paint);
-  }
-
-  @override
-  bool shouldRepaint(_QrPainter oldDelegate) => oldDelegate.image != image;
 }
