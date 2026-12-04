@@ -85,6 +85,11 @@ CI 讀 repository variable（不是 secret）`DISCORD_APPLICATION_ID`；未設�
 `AuthenticationActivity` 的 `discord-<ID>` scheme，以及 iOS `Info.plist` 的
 `AGPDiscordApplicationId` 與 `CFBundleURLTypes`。
 
+Android 外掛以 `Resources.getIdentifier` 依名稱讀取這個字串，程式碼沒有直接參照，
+release 建置的資源縮減會把它刪掉（App 會顯示「這個版本沒有設定 Discord 應用程式 ID」）。
+因此腳本同時寫入 `res/raw/discord_social_sdk_keep.xml`（`tools:keep`，不會打包進 App），
+CI 也會用 `aapt2 dump resources` 確認 APK 內仍有這個 ID。
+
 ## 3. SDK 壓縮檔內容（1.11.24259）
 
 官方下載檔 `DiscordSocialSdk-1.11.24259.zip`（788,636,617 bytes，

@@ -487,6 +487,17 @@ def add_discord_social_sdk(manifest_path, res_dir, plist_path):
                      f'    <string name="discord_application_id" translatable="false">{DISCORD_APP_ID}</string>\n'
                      '</resources>\n')
     print('  wrote', os.path.join(values, 'discord_social_sdk.xml'))
+    # 外掛用 getIdentifier 找這個字串, 程式碼裡沒有 R.string 參照, release 建置的
+    # 資源縮減會把它當成沒用到的資源刪掉 (App 就顯示「沒有設定應用程式 ID」).
+    # keep 檔只給縮減器看, 不會打包進 App.
+    raw = os.path.join(res_dir, 'raw')
+    os.makedirs(raw, exist_ok=True)
+    with open(os.path.join(raw, 'discord_social_sdk_keep.xml'), 'w', encoding='utf-8') as handle:
+        handle.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                     '<!-- tool/prepare_platforms.sh 產生的, 別直接改 -->\n'
+                     '<resources xmlns:tools="http://schemas.android.com/tools"\n'
+                     '    tools:keep="@string/discord_application_id" />\n')
+    print('  wrote', os.path.join(raw, 'discord_social_sdk_keep.xml'))
 
     # --- iOS -------------------------------------------------------------
     with open(plist_path, 'rb') as handle:

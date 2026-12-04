@@ -214,6 +214,11 @@ jobs:
           MANIFEST="$("${AAPT2}" dump xmltree --file AndroidManifest.xml "${APK}")"
           grep -q "com.discord.socialsdk.AuthenticationActivity" <<< "${MANIFEST}"
           grep -q "discord-${APP_ID}" <<< "${MANIFEST}" || { echo "::error::OAuth callback scheme discord-${APP_ID} missing"; exit 1; }
+          # The plugin looks the ID up by name at runtime, so resource shrinking
+          # removes it unless the keep file survives (the app then reports that
+          # this build has no application ID).
+          "${AAPT2}" dump resources "${APK}" | grep -q "${APP_ID}" \
+            || { echo "::error::string resource discord_application_id (${APP_ID}) was stripped from the APK"; exit 1; }
           if grep -q -E "RECORD_AUDIO|FOREGROUND_SERVICE_MICROPHONE|BLUETOOTH_CONNECT" <<< "${MANIFEST}"; then
             echo "::error::voice-only permissions from the SDK were not removed"; exit 1
           fi
