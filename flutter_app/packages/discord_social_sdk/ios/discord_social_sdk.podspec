@@ -47,6 +47,11 @@ through the Discord app or the system browser, and Rich Presence updates.
     'DEFINES_MODULE' => 'YES',
     'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20',
     'CLANG_CXX_LIBRARY' => 'libc++',
+    # CocoaPods copies the right XCFramework slice into
+    # PODS_XCFRAMEWORKS_BUILD_DIR and adds it to FRAMEWORK_SEARCH_PATHS, but
+    # does not link a *dynamic* vendored XCFramework into a pod that has its
+    # own sources, so the bridge's Discord_* C calls were undefined.
+    'OTHER_LDFLAGS' => '$(inherited) -framework "discord_partner_sdk"',
     # The XCFramework only has arm64 slices (device and Apple-silicon simulator).
     'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386 x86_64',
   }
