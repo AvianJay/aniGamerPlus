@@ -354,6 +354,9 @@ def _verify_password(user, password):
     return legacy_password is not None and secrets.compare_digest(str(legacy_password), password)
 
 
+LEGACY_DISCORD_FIELD = 'discord_presence'
+
+
 def _normalize_user(user, fallback_role='user'):
     changed = False
     normalized = dict(user or {})
@@ -385,6 +388,14 @@ def _normalize_user(user, fallback_role='user'):
         changed = True
     if normalized.get('password_hash') and 'password' in normalized:
         normalized.pop('password', None)
+        changed = True
+
+    # Old app versions stored a password-encrypted Discord *user* token here for
+    # the unofficial Gateway presence. The app now uses the official Discord
+    # Social SDK (OAuth2, tokens stay on the device), and the server can never
+    # decrypt or convert these blobs, so they are dropped on the first load.
+    if LEGACY_DISCORD_FIELD in normalized:
+        normalized.pop(LEGACY_DISCORD_FIELD, None)
         changed = True
 
     return normalized, changed
@@ -4077,78 +4088,14 @@ def _register_blocking(request, reqdata):
     return update_user_data(_append)
 
 
-def _discord_credentials_guard(request):
-    gated = _user_control_gate(_get_current_settings())
-    if gated is not None:
-        return gated
-    if not find_user_by_token(request.cookies.get('token')):
-        return JSONResponse({'message': 'login required'}, status_code=401)
-    return None
-
-
-def _validate_discord_credentials(value):
-    """Accept only the bounded, versioned client ciphertext envelope."""
-    import base64
-    import binascii
-    fields = {'v', 'kdf', 'iterations', 'salt', 'nonce', 'ciphertext', 'mac'}
-    if not isinstance(value, dict) or set(value) != fields:
-        return False
-    if (type(value['v']) is not int or value['v'] != 1
-            or value['kdf'] != 'pbkdf2-sha256'
-            or type(value['iterations']) is not int
-            or value['iterations'] != 600000):
-        return False
-    for name, minimum, maximum in (
-            ('salt', 16, 16), ('nonce', 12, 12), ('mac', 16, 16),
-            ('ciphertext', 1, 4096)):
-        raw = value[name]
-        if not isinstance(raw, str) or len(raw) > 5500:
-            return False
-        try:
-            size = len(base64.b64decode(raw, validate=True))
-        except (ValueError, binascii.Error):
-            return False
-        if not minimum <= size <= maximum:
-            return False
-    return True
-
-
+# Retired: the encrypted Discord user-token sync used by the unofficial Gateway
+# presence. Stored ciphertext is purged by _normalize_user; older apps get a
+# clear answer instead of a login redirect or a silent 404.
 @app.api_route('/user/discord', methods=['GET', 'PUT', 'DELETE'])
-async def discord_credentials(request: Request):
-    denied = await run_in_threadpool(_discord_credentials_guard, request)
-    if denied is not None:
-        return denied
-    payload = None
-    if request.method == 'PUT':
-        try:
-            payload = await request.json()
-        except (ValueError, UnicodeDecodeError):
-            return JSONResponse({'message': 'invalid ciphertext'}, status_code=400)
-    return await run_in_threadpool(_discord_credentials_blocking, request, payload)
-
-
-def _discord_credentials_blocking(request, payload):
-    denied = _discord_credentials_guard(request)
-    if denied is not None:
-        return denied
-    if request.method == 'PUT' and not _validate_discord_credentials(payload):
-        return JSONResponse({'message': 'invalid ciphertext'}, status_code=400)
-
-    def apply(userdata):
-        user = find_user_by_token(request.cookies.get('token'), userdata)
-        if not user:
-            return (JSONResponse({'message': 'login required'}, status_code=401), False)
-        if request.method == 'GET':
-            response = JSONResponse({'credentials': user.get('discord_presence')},
-                                    headers={'Cache-Control': 'no-store'})
-            return (response, False)
-        if request.method == 'PUT':
-            user['discord_presence'] = dict(payload)
-        else:
-            user.pop('discord_presence', None)
-        return (JSONResponse({'status': '200'}, headers={'Cache-Control': 'no-store'}), True)
-
-    return update_user_data(apply)
+async def discord_credentials_retired(request: Request):
+    return JSONResponse(
+        {'message': 'Discord 登入同步已停用：請更新 App，並在 App 內以 Discord 官方授權重新連結。'},
+        status_code=410, headers={'Cache-Control': 'no-store'})
 
 
 @app.api_route('/usermanage', methods=['GET', 'POST'])
@@ -4178,7 +4125,6 @@ def _usermanage_blocking(request, reqdata):
             safe_user.pop('password', None)
             safe_user.pop('password_hash', None)
             safe_user.pop('token', None)
-            safe_user.pop('discord_presence', None)
             users.append(safe_user)
         # 手機 app 沒有辦法解析 usermanage.html, 拿同一份資料的 JSON 版
         if request.query_params.get('format') == 'json':
@@ -4242,7 +4188,6 @@ def _usermanage_blocking(request, reqdata):
                 target_user['password_hash'] = precomputed_hash
                 target_user.pop('password', None)
                 target_user['token'] = precomputed_token
-                target_user.pop('discord_presence', None)
             if reqdata.get('role') is not None:
                 target_user['role'] = _normalize_role(reqdata.get('role'))
             else:
@@ -4302,7 +4247,6 @@ def _userinfo_blocking(request, reqdata):
         safe_user.pop('password', None)
         safe_user.pop('password_hash', None)
         safe_user.pop('token', None)
-        safe_user.pop('discord_presence', None)
         return _render(request, 'userinfo.html', {'user': safe_user})
 
     if not reqdata:
@@ -4319,7 +4263,6 @@ def _userinfo_blocking(request, reqdata):
         ret_data.pop('token', None)
         ret_data.pop('password', None)
         ret_data.pop('password_hash', None)
-        ret_data.pop('discord_presence', None)
         return JSONResponse(ret_data)
 
     if action in ('changepassword', 'change'):
@@ -4351,8 +4294,6 @@ def _userinfo_blocking(request, reqdata):
             fresh_user['password_hash'] = new_hash
             fresh_user.pop('password', None)
             fresh_user['token'] = new_token
-            # The old password-derived ciphertext is no longer unlockable.
-            fresh_user.pop('discord_presence', None)
             return (JSONResponse({"status": "200", "message": "密碼修改成功!", "logout": True}), True)
 
         return update_user_data(_apply_pw)

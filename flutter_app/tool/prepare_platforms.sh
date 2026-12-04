@@ -11,11 +11,22 @@
 # 可用環境變數:
 #   ORG        套件名前綴, 預設 tw.avianjay (→ tw.avianjay.agpp)
 #   APP_LABEL  桌面上顯示的名字, 預設 aniGamerPlus
+#   DISCORD_APPLICATION_ID
+#              Discord 播放動態用的應用程式 ID (公開的, 不是密鑰),
+#              預設 1555902211140231211. 授權回呼的 discord-<ID> scheme 跟著它.
+#
+# Discord Social SDK 本體 (專有, 不在 repo 裡) 另外用 tool/discord_social_sdk.py
+# 安裝, 見 docs/discord-social-sdk.md. 這支只檢查、不下載.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ORG="${ORG:-tw.avianjay}"
 APP_LABEL="${APP_LABEL:-aniGamerPlus}"
+DISCORD_APPLICATION_ID="${DISCORD_APPLICATION_ID:-1555902211140231211}"
+if ! [[ "$DISCORD_APPLICATION_ID" =~ ^[0-9]{15,19}$ ]]; then
+  echo "DISCORD_APPLICATION_ID 要是 Discord 應用程式 ID (15-19 位數字)." >&2
+  exit 1
+fi
 
 cd "$ROOT"
 
@@ -47,7 +58,7 @@ cp -R "$TMP/scaffold/android" android
 cp -R "$TMP/scaffold/ios" ios
 
 echo "==> 打補丁"
-APP_LABEL="$APP_LABEL" "$PYTHON" - <<'PYTHON'
+APP_LABEL="$APP_LABEL" DISCORD_APPLICATION_ID="$DISCORD_APPLICATION_ID" "$PYTHON" - <<'PYTHON'
 import os
 import plistlib
 import xml.etree.ElementTree as ET
@@ -55,6 +66,7 @@ import xml.etree.ElementTree as ET
 ANDROID = 'http://schemas.android.com/apk/res/android'
 TOOLS = 'http://schemas.android.com/tools'
 LABEL = os.environ.get('APP_LABEL', 'aniGamerPlus')
+DISCORD_APP_ID = os.environ['DISCORD_APPLICATION_ID']
 
 
 def attr(name):
@@ -384,8 +396,10 @@ dependencies {
     print('  patched', gradle_path, '(cast)')
 
 
-def patch_discord_storage(gradle_path, project_path):
-    # Secure storage stays on its originating device; preferences still back up.
+def patch_secure_storage(gradle_path, project_path):
+    # Discord 的 OAuth token 放在 flutter_secure_storage: 只留在這台裝置上,
+    # 不進雲端備份 / 換機搬移; 一般偏好照樣備份.
+    # minSdk 24: Discord Social SDK 支援 Android 7.0 以上.
     xml_dir = os.path.join('android', 'app', 'src', 'main', 'res', 'xml')
     os.makedirs(xml_dir, exist_ok=True)
     exclusion = '<exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>'
@@ -410,6 +424,90 @@ def patch_discord_storage(gradle_path, project_path):
         'INFOPLIST_FILE = Runner/Info.plist;\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;')
     with open(project_path, 'w', encoding='utf-8', newline='') as f:
         f.write(project)
+
+
+def add_discord_social_sdk(manifest_path, res_dir, plist_path):
+    # 官方 Discord Social SDK (packages/discord_social_sdk) 需要的平台設定.
+    # 見 docs/discord-social-sdk.md 與 Discord 的 Account Linking on Mobile 文件.
+    scheme = 'discord-' + DISCORD_APP_ID
+
+    # --- Android ---------------------------------------------------------
+    ET.register_namespace('android', ANDROID)
+    ET.register_namespace('tools', TOOLS)
+    tree = ET.parse(manifest_path)
+    manifest = tree.getroot()
+    application = manifest.find('application')
+    if application is None:
+        raise RuntimeError(f'no <application> in {manifest_path}')
+
+    # Client::Authorize 的回呼: SDK 自己的 AuthenticationActivity 接
+    # discord-<ID>:/authorize/callback (SDK 的 manifest 已經宣告這個 activity,
+    # 這裡只補上 App 專屬的 scheme, 合併時兩份會併成一份).
+    activity = ET.SubElement(application, 'activity')
+    activity.set(attr('name'), 'com.discord.socialsdk.AuthenticationActivity')
+    activity.set(attr('exported'), 'true')
+    intent = ET.SubElement(activity, 'intent-filter')
+    ET.SubElement(intent, 'action').set(attr('name'), 'android.intent.action.VIEW')
+    ET.SubElement(intent, 'category').set(attr('name'), 'android.intent.category.DEFAULT')
+    ET.SubElement(intent, 'category').set(attr('name'), 'android.intent.category.BROWSABLE')
+    ET.SubElement(intent, 'data').set(attr('scheme'), scheme)
+
+    # 這個 App 只用 Rich Presence, 不用語音: 官方文件允許用 tools:node="remove"
+    # 拿掉 SDK 為語音帶進來的權限 (INTERNET 以外). FOREGROUND_SERVICE 與
+    # FOREGROUND_SERVICE_MEDIA_PLAYBACK 投放和背景下載本來就要用, 留著.
+    declared = {node.get(attr('name')) for node in manifest.findall('uses-permission')}
+    for unwanted in ('android.permission.RECORD_AUDIO',
+                     'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+                     'android.permission.MODIFY_AUDIO_SETTINGS',
+                     'android.permission.BLUETOOTH',
+                     'android.permission.BLUETOOTH_CONNECT'):
+        if unwanted in declared:
+            raise RuntimeError(f'{unwanted} is declared by the app itself')
+        node = ET.Element('uses-permission')
+        node.set(attr('name'), unwanted)
+        node.set('{%s}node' % TOOLS, 'remove')
+        manifest.insert(0, node)
+    # 語音通話用的前景服務 (mediaPlayback|microphone) 也不需要
+    service = ET.SubElement(application, 'service')
+    service.set(attr('name'), 'com.discord.socialsdk.ForegroundService')
+    service.set('{%s}node' % TOOLS, 'remove')
+
+    if hasattr(ET, 'indent'):
+        ET.indent(tree, space='    ')
+    tree.write(manifest_path, encoding='utf-8', xml_declaration=True)
+    print('  patched', manifest_path, '(discord social sdk)')
+
+    # 外掛從這個字串資源讀應用程式 ID (數字放 meta-data 會被當成數值)
+    values = os.path.join(res_dir, 'values')
+    os.makedirs(values, exist_ok=True)
+    with open(os.path.join(values, 'discord_social_sdk.xml'), 'w', encoding='utf-8') as handle:
+        handle.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                     '<!-- tool/prepare_platforms.sh 產生的, 別直接改 -->\n'
+                     '<resources>\n'
+                     f'    <string name="discord_application_id" translatable="false">{DISCORD_APP_ID}</string>\n'
+                     '</resources>\n')
+    print('  wrote', os.path.join(values, 'discord_social_sdk.xml'))
+
+    # --- iOS -------------------------------------------------------------
+    with open(plist_path, 'rb') as handle:
+        info = plistlib.load(handle)
+    types = [entry for entry in (info.get('CFBundleURLTypes') or [])
+             if scheme not in (entry.get('CFBundleURLSchemes') or [])]
+    types.append({
+        'CFBundleURLName': 'discord-social-sdk',
+        'CFBundleURLSchemes': [scheme],
+    })
+    info['CFBundleURLTypes'] = types
+    # 先問裝了 Discord App 沒有, 有的話直接在 App 裡授權
+    schemes = set(info.get('LSApplicationQueriesSchemes') or [])
+    schemes.add('discord')
+    info['LSApplicationQueriesSchemes'] = sorted(schemes)
+    info['AGPDiscordApplicationId'] = DISCORD_APP_ID
+    # 授權回呼的網址由 SDK 自己接; 別讓 Flutter 把它當成頁面路由推進去
+    info['FlutterDeepLinkingEnabled'] = False
+    with open(plist_path, 'wb') as handle:
+        plistlib.dump(info, handle)
+    print('  patched', plist_path, '(discord social sdk)')
 
 
 def patch_android_signing(path):
@@ -923,12 +1021,19 @@ patch_app_delegate(os.path.join('ios', 'Runner', 'AppDelegate.swift'))
 # 要在 patch_ios_deployment 之後: 那一支把專案裡每一個部署目標都改成 15.0,
 # 這個 extension 得是 16.2
 add_live_activity_extension(os.path.join('ios', 'Runner.xcodeproj', 'project.pbxproj'))
-patch_discord_storage(os.path.join('android', 'app', 'build.gradle.kts'),
-                      os.path.join('ios', 'Runner.xcodeproj', 'project.pbxproj'))
+patch_secure_storage(os.path.join('android', 'app', 'build.gradle.kts'),
+                     os.path.join('ios', 'Runner.xcodeproj', 'project.pbxproj'))
+add_discord_social_sdk(os.path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml'),
+                       os.path.join('android', 'app', 'src', 'main', 'res'),
+                       os.path.join('ios', 'Runner', 'Info.plist'))
 PYTHON
 
 echo "==> flutter pub get"
 flutter pub get
+
+echo "==> Discord Social SDK (DISCORD_APPLICATION_ID=$DISCORD_APPLICATION_ID)"
+# 只是提醒: 沒裝的話 Gradle / pod install 會直接報錯, 不會默默做出少了功能的版本
+"$PYTHON" tool/discord_social_sdk.py status || true
 
 echo
 echo "好了. 接著可以:"

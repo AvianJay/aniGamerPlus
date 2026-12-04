@@ -1,354 +1,749 @@
-import 'dart:convert';
-import 'dart:io';
+// Discord 播放動態 (官方 Discord Social SDK). 原生 SDK 換成假的: 這裡測的是
+// 對應、節流、token 生命週期、帳號隔離、舊資料清除, 不是 Discord 本身.
+import 'dart:async';
 
-import 'package:agp_mobile/src/state/discord_crypto.dart';
 import 'package:agp_mobile/src/api/client.dart';
-import 'package:agp_mobile/src/state/discord_gateway.dart';
+import 'package:agp_mobile/src/state/cast.dart';
 import 'package:agp_mobile/src/state/discord_presence.dart';
 import 'package:agp_mobile/src/state/prefs.dart';
+import 'package:discord_social_sdk/discord_social_sdk.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-Future<void> until(bool Function() condition) async {
-  final deadline = DateTime.now().add(const Duration(seconds: 8));
+Future<void> until(bool Function() condition, {String what = 'condition'}) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 5));
   while (!condition()) {
-    if (DateTime.now().isAfter(deadline)) fail('Timed out waiting for Gateway');
-    await Future<void>.delayed(const Duration(milliseconds: 10));
+    if (DateTime.now().isAfter(deadline)) fail('Timed out waiting for $what');
+    await Future<void>.delayed(const Duration(milliseconds: 5));
   }
 }
 
-class FakeGateway {
-  late HttpServer server;
-  final sockets = <WebSocket>[];
-  final frames = <Map<String, dynamic>>[];
-  final urls = <String>[];
-  bool ack = true;
-  final closing = <WebSocket>{};
-  Future<void> start() async {
-    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((request) async {
-      final socket = await WebSocketTransformer.upgrade(request);
-      sockets.add(socket);
-      socket.add(jsonEncode({
-        'op': 10,
-        'd': {'heartbeat_interval': 100}
-      }));
-      socket.listen((raw) {
-        if (closing.contains(socket) || socket.readyState != WebSocket.open) {
-          return;
-        }
-        final frame =
-            (jsonDecode(raw as String) as Map).cast<String, dynamic>();
-        frames.add(frame);
-        if (frame['op'] == 1 && ack) socket.add(jsonEncode({'op': 11}));
-        if (frame['op'] == 2) {
-          socket.add(jsonEncode({
-            'op': 0,
-            's': 42,
-            't': 'READY',
-            'd': {
-              'session_id': 'fake-session',
-              'resume_gateway_url': 'wss://gateway.discord.gg'
-            }
-          }));
-        }
-        if (frame['op'] == 6) {
-          socket.add(jsonEncode({'op': 0, 's': 43, 't': 'RESUMED', 'd': {}}));
-        }
-      });
-    });
-  }
+Future<void> settle([int ms = 120]) =>
+    Future<void>.delayed(Duration(milliseconds: ms));
 
-  Future<WebSocket> connect(String url) {
-    urls.add(url);
-    return WebSocket.connect('ws://127.0.0.1:${server.port}/');
-  }
+DiscordTokens tokens(String tag, {int expiresIn = 604800}) => DiscordTokens(
+    accessToken: 'access-$tag',
+    refreshToken: 'refresh-$tag',
+    expiresIn: expiresIn,
+    scope: 'openid sdk.social_layer_presence');
 
-  List<Map<String, dynamic>> get presences =>
-      frames.where((f) => f['op'] == 3).toList();
-  Future<void> close() async {
-    closing.addAll(sockets);
-    for (final socket in sockets) {
-      await socket.close();
-    }
-    await server.close(force: true);
-  }
-}
+const invalidGrant = DiscordSdkException('http',
+    errorType: 2, httpStatus: 400, message: 'invalid_grant');
+const offline = DiscordSdkException('network', errorType: 1, retryable: true);
 
-class UnavailableStorage extends FlutterSecureStorage {
+class FakeSdk implements DiscordSdkApi {
+  final _events = StreamController<DiscordSdkEvent>.broadcast();
+  DiscordSdkAvailability availabilityValue = const DiscordSdkAvailability(
+      supported: true,
+      applicationId: '1555902211140231211',
+      sdkVersion: '1.11.24259');
+
+  final log = <String>[];
+  final connects = <String>[];
+  final refreshes = <String>[];
+  final revoked = <String>[];
+  final activities = <DiscordActivity>[];
+  int clears = 0, disconnects = 0, shutdowns = 0, initializes = 0;
+
+  Completer<DiscordTokens>? pendingAuthorize;
+  Object? authorizeError;
+  DiscordTokens Function() nextAuthorize = () => tokens('a');
+  Object? refreshError;
+  DiscordTokens Function() nextRefresh = () => tokens('r');
+  Object? connectError;
+  final updateErrors = <Object>[];
+  bool autoReady = true;
+  Completer<void>? shutdownGate;
+
+  void emit(DiscordSdkEvent event) => _events.add(event);
+  void status(DiscordClientStatus status,
+          [DiscordClientError error = DiscordClientError.none, int detail = 0]) =>
+      emit(DiscordStatusEvent(status, error, detail));
+
   @override
-  Future<void> delete(
-      {required String key,
-      AppleOptions? iOptions,
-      AndroidOptions? aOptions,
-      LinuxOptions? lOptions,
-      WindowsOptions? wOptions,
-      WebOptions? webOptions,
-      AppleOptions? mOptions}) async {
-    throw StateError('storage temporarily unavailable');
+  Stream<DiscordSdkEvent> get events => _events.stream;
+  @override
+  Future<DiscordSdkAvailability> availability() async => availabilityValue;
+  @override
+  Future<String?> licenseNotices() async => 'notices';
+  @override
+  Future<void> initialize() async {
+    initializes++;
+    log.add('initialize');
+  }
+
+  @override
+  Future<void> shutdown() async {
+    shutdowns++;
+    log.add('shutdown');
+    final gate = shutdownGate;
+    if (gate != null) await gate.future;
+    log.add('shutdown done');
+  }
+
+  @override
+  Future<DiscordTokens> authorize() async {
+    log.add('authorize');
+    if (authorizeError != null) throw authorizeError!;
+    final pending = pendingAuthorize;
+    if (pending != null) return pending.future;
+    return nextAuthorize();
+  }
+
+  @override
+  Future<void> abortAuthorize() async => log.add('abortAuthorize');
+
+  @override
+  Future<DiscordTokens> refreshToken(String refreshToken) async {
+    refreshes.add(refreshToken);
+    log.add('refresh');
+    if (refreshError != null) throw refreshError!;
+    return nextRefresh();
+  }
+
+  @override
+  Future<DiscordUser> fetchCurrentUser(String accessToken) async =>
+      DiscordUser(id: '42', name: 'Tester-$accessToken');
+
+  @override
+  Future<void> connect(String accessToken) async {
+    connects.add(accessToken);
+    log.add('connect');
+    if (connectError != null) throw connectError!;
+    if (autoReady) {
+      scheduleMicrotask(() {
+        status(DiscordClientStatus.connecting);
+        status(DiscordClientStatus.ready);
+      });
+    }
+  }
+
+  @override
+  Future<void> disconnect() async {
+    disconnects++;
+    log.add('disconnect');
+    scheduleMicrotask(() => status(DiscordClientStatus.disconnected));
+  }
+
+  @override
+  Future<void> revokeToken(String token) async {
+    revoked.add(token);
+    log.add('revoke');
+  }
+
+  @override
+  Future<void> updateRichPresence(DiscordActivity activity) async {
+    log.add('update');
+    if (updateErrors.isNotEmpty) throw updateErrors.removeAt(0);
+    activities.add(activity);
+  }
+
+  @override
+  Future<void> clearRichPresence() async {
+    clears++;
+    log.add('clear');
   }
 }
 
-DiscordPlayback playback({bool playing = true, double position = 120}) =>
-    DiscordPlayback(
-        sn: '123',
-        title: '測試動畫',
-        episode: '第 2 集',
-        position: position,
-        duration: 1440,
-        playing: playing);
+/// CastController 的 notifyListeners 是 protected; 測試自己推一下
+class TestCast extends CastController {
+  void changed() => notifyListeners();
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  // Match the existing loopback suites: the binding's 400-response HTTP mock
-  // must not intercept the real local auth server used by this integration test.
-  HttpOverrides.global = null;
 
-  test('password ciphertext authenticates password, account and tampering',
-      () async {
-    final envelope = await DiscordCipher.encrypt(
-        'fake-discord-credential', 'password123', 'alice');
-    expect(jsonEncode(envelope), isNot(contains('fake-discord-credential')));
-    expect(await DiscordCipher.decrypt(envelope, 'password123', 'alice'),
-        'fake-discord-credential');
-    await expectLater(
-        DiscordCipher.decrypt(envelope, 'wrong-password', 'alice'),
-        throwsA(anything));
-    await expectLater(DiscordCipher.decrypt(envelope, 'password123', 'bob'),
-        throwsA(anything));
-    await expectLater(
-        DiscordCipher.decrypt(
-            {...envelope, 'iterations': 1}, 'password123', 'alice'),
-        throwsFormatException);
-  }, timeout: const Timeout(Duration(minutes: 3)));
+  late FakeSdk sdk;
+  late Prefs prefs;
+  late DateTime now;
+  var webDataCleared = 0;
+  const storage = FlutterSecureStorage();
 
-  test('TV credentials use ephemeral encryption and connection binding',
-      () async {
-    final receiver = await DiscordTransfer.create();
-    final envelope = await DiscordTransfer.seal(
-        'fake-tv-credential',
-        'Test user',
-        receiver.publicKey,
-        receiver.challenge,
-        'tv:phone:pair-secret');
-    expect(jsonEncode(envelope), isNot(contains('fake-tv-credential')));
-    expect(await receiver.open(envelope, 'tv:phone:pair-secret'),
-        (token: 'fake-tv-credential', name: 'Test user'));
-    await expectLater(
-        receiver.open(envelope, 'tv:other:pair-secret'), throwsA(anything));
-    final other = await DiscordTransfer.create();
-    await expectLater(
-        other.open(envelope, 'tv:phone:pair-secret'), throwsA(anything));
-  });
-
-  test(
-      'credentials survive restart only for the same server and user, logout erases them',
-      () async {
+  Future<DiscordPresence> make(
+      {Map<String, String> stored = const {},
+      Map<String, Object> preferences = const {},
+      bool supported = true}) async {
     SharedPreferences.setMockInitialValues({});
-    FlutterSecureStorage.setMockInitialValues({});
-    final prefs = await Prefs.load();
-    final presence =
-        DiscordPresence(prefs, httpClient: MockClient((request) async {
-      expect(request.url.host, 'discord.com');
-      expect(request.followRedirects, isFalse);
-      expect(request.url.path, '/api/v10/users/@me');
-      return http.Response(jsonEncode({'username': 'Test user'}), 200);
-    }));
-    addTearDown(presence.dispose);
-    await presence.useAccount('https://server-a', 'alice');
-    await presence.link('fake-credential');
-    expect(presence.linked, isTrue);
-    expect(presence.enabled, isFalse);
-    await presence.useAccount('https://server-a', 'bob');
-    expect(presence.linked, isFalse);
-    await presence.useAccount('https://server-b', 'alice');
-    expect(presence.linked, isFalse);
-    await presence.useAccount('https://server-a', 'alice');
-    expect(presence.linked, isTrue);
-    await presence.forget();
-    await presence.useAccount('https://server-a', 'bob');
-    await presence.useAccount('https://server-a', 'alice');
-    expect(presence.linked, isFalse);
-  });
-
-  test(
-      'server sync sends only ciphertext and unlock restores a signed-in account',
-      () async {
-    SharedPreferences.setMockInitialValues({});
-    FlutterSecureStorage.setMockInitialValues({});
-    final prefs = await Prefs.load();
-    Map<String, dynamic>? saved;
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((request) async {
-      final raw = await utf8.decoder.bind(request).join();
-      if (request.uri.path == '/login') {
-        final form = Uri.splitQueryString(raw);
-        if (form['username'] == 'alice' && form['password'] == 'password123') {
-          request.response.statusCode = 302;
-          request.response.headers.set('location', '/watch');
-          request.response.cookies.add(Cookie('token', 'fake-server-session'));
-        } else {
-          request.response.statusCode = 302;
-          request.response.headers.set('location', '/login?error=1');
-        }
-      } else {
-        expect(request.uri.path, '/user/discord');
-        expect(request.headers.value('cookie'), 'token=fake-server-session');
-        request.response.headers.contentType = ContentType.json;
-        if (request.method == 'PUT') {
-          expect(raw, isNot(contains('fake-discord-credential')));
-          expect(raw, isNot(contains('password123')));
-          saved = (jsonDecode(raw) as Map).cast<String, dynamic>();
-          request.response.write(jsonEncode({'status': '200'}));
-        } else if (request.method == 'DELETE') {
-          saved = null;
-          request.response.write(jsonEncode({'status': '200'}));
-        } else {
-          request.response.write(jsonEncode({'credentials': saved}));
-        }
-      }
-      await request.response.close();
-    });
-    final base = 'http://127.0.0.1:${server.port}';
-    final client = AgpClient(baseUrl: base, token: 'fake-server-session');
+    FlutterSecureStorage.setMockInitialValues(Map.of(stored));
+    // Prefs 是整個行程共用的一份: 每個測試自己把 Discord 相關的值設回來
+    prefs = await Prefs.load();
+    await prefs.setDiscordPresence(preferences['agp-discord-presence'] == true);
+    await prefs.setDiscordAccount(
+        (preferences['agp-discord-account'] as String?) ?? '');
+    await prefs.setDiscordLegacyPurged(false);
+    await prefs.setDiscordLegacyNotice(false);
     final presence = DiscordPresence(prefs,
-        httpClient: MockClient((request) async =>
-            http.Response(jsonEncode({'username': 'Test user'}), 200)));
-    addTearDown(() async {
-      presence.dispose();
-      client.close();
-      await server.close(force: true);
-    });
-    await presence.useAccount(base, 'alice');
-    await presence.link('fake-discord-credential');
-    await expectLater(
-        presence.sync(client, 'wrong-password'), throwsA(isA<ApiException>()));
-    expect(saved, isNull);
-    await presence.sync(client, 'password123');
-    expect(saved, isNotNull);
-    await presence.forget();
-    expect(presence.linked, isFalse);
-    expect(await presence.unlock(client, 'password123'), isTrue);
-    expect(presence.linked, isTrue);
-    await presence.forget(client: client, remote: true);
-    expect(saved, isNull);
-    expect(presence.linked, isFalse);
-  });
-
-  test(
-      'server logout can clear active credentials when secure storage is unavailable',
-      () async {
-    SharedPreferences.setMockInitialValues({});
-    FlutterSecureStorage.setMockInitialValues({});
-    final presence = DiscordPresence(await Prefs.load(),
-        storage: UnavailableStorage(),
-        httpClient: MockClient(
-            (_) async => http.Response('{"username":"Test user"}', 200)));
+        storage: storage,
+        sdk: sdk,
+        platformSupported: supported,
+        clock: () => now,
+        clearLegacyWebData: () async => webDataCleared++,
+        updateInterval: const Duration(milliseconds: 40),
+        idleDisconnect: const Duration(milliseconds: 150),
+        retryDelay: const Duration(milliseconds: 30));
     addTearDown(presence.dispose);
-    await presence.useAccount('https://server', 'alice');
-    await presence.link('fake-credential');
-    expect(presence.linked, isTrue);
-    await presence.forget(bestEffort: true);
-    expect(presence.linked, isFalse);
-    await expectLater(presence.forget(), throwsStateError);
+    return presence;
+  }
+
+  Future<DiscordPresence> linked() async {
+    final presence = await make(preferences: {'agp-discord-presence': true});
+    await presence.useAccount('http://server', 'alice');
+    await presence.authorize();
+    return presence;
+  }
+
+  void play(DiscordPresence presence,
+      {double position = 120,
+      bool playing = true,
+      double rate = 1,
+      String sn = '123',
+      String episode = '第 2 集',
+      String cover = 'https://p2.bahamut.com.tw/B/ACG/c/12/0000123412.JPG'}) {
+    presence.update(
+        sn: sn,
+        title: '測試動畫',
+        episode: episode,
+        position: position,
+        duration: 1440,
+        playing: playing,
+        rate: rate,
+        cover: cover);
+  }
+
+  setUp(() {
+    sdk = FakeSdk();
+    now = DateTime.utc(2026, 12, 4, 12);
+    webDataCleared = 0;
   });
 
-  group('Gateway', () {
-    late FakeGateway fake;
-    late DiscordGateway gateway;
-    setUp(() async {
-      fake = FakeGateway();
-      await fake.start();
-      gateway = DiscordGateway(
-          connect: fake.connect,
-          updateInterval: const Duration(milliseconds: 30),
-          reconnectDelay: const Duration(milliseconds: 10));
-      gateway.setToken('fake-credential');
-    });
-    tearDown(() async {
-      gateway.dispose();
-      await fake.close();
-    });
-
-    test('watching payload, integer heartbeat, pause, seek, and clear',
-        () async {
-      gateway.update(playback());
-      await until(() => fake.presences.isNotEmpty);
-      final activity = fake.presences.first['d']['activities'][0] as Map;
-      expect(activity['application_id'], discordApplicationId);
-      expect(activity['type'], 3);
-      expect(activity['details'], '測試動畫');
-      expect(activity['timestamps']['end'],
-          greaterThan(activity['timestamps']['start']));
-      expect(fake.presences.first['d']['afk'], isTrue);
-      await until(() => fake.frames.any((f) => f['op'] == 1));
-      expect(fake.frames.firstWhere((f) => f['op'] == 1)['d'], 42);
-      gateway.update(playback(playing: false));
-      await until(() => fake.presences.length == 2);
-      expect(
-          fake.presences.last['d']['activities'][0]['state'], contains('已暫停'));
-      expect(fake.presences.last['d']['activities'][0],
-          isNot(contains('timestamps')));
-      gateway.update(playback(position: 800));
-      await until(() => fake.presences.length == 3);
-      gateway.stopPlayback();
-      await until(() => fake.presences.last['d']['activities'].isEmpty);
+  group('Presence payload', () {
+    test('watching activity with name, title, episode, artwork and timestamps',
+        () {
+      const playback = DiscordPlayback(
+          sn: '1',
+          title: '測試動畫',
+          episode: '第 2 集',
+          position: 120,
+          duration: 1440,
+          playing: true,
+          rate: 2,
+          cover: 'https://p2.bahamut.com.tw/cover.jpg');
+      final activity = playback.toActivity(now);
+      expect(activity.type, DiscordActivityType.watching);
+      expect(activity.type.value, 3);
+      expect(activity.name, 'aniGamerPlus');
+      expect(activity.details, '測試動畫');
+      expect(activity.state, '第 2 集');
+      final ms = now.millisecondsSinceEpoch;
+      // 兩倍速: 已經播了 60 秒的實際時間, 剩下 660 秒
+      expect(activity.startMs, ms - 60000);
+      expect(activity.endMs, ms + 660000);
+      expect(activity.largeImage, 'https://p2.bahamut.com.tw/cover.jpg');
+      expect(activity.largeText, '測試動畫');
     });
 
-    test('coalesces rapid updates and retains the latest playback state',
-        () async {
-      gateway.update(playback());
-      await until(() => fake.presences.isNotEmpty);
-      for (var n = 0; n < 20; n++) {
-        gateway.update(playback(playing: false, position: n.toDouble()));
+    test('paused shows the suffix and no running timer', () {
+      final activity = const DiscordPlayback(
+              sn: '1',
+              title: 'T1',
+              episode: '第 2 集',
+              position: 10,
+              duration: 100,
+              playing: false)
+          .toActivity(now);
+      expect(activity.state, '第 2 集 · 已暫停');
+      expect(activity.startMs, isNull);
+      expect(activity.endMs, isNull);
+    });
+
+    test('only public https artwork is sent to Discord', () {
+      for (final url in [
+        'http://p2.bahamut.com.tw/a.jpg',
+        'https://192.168.1.2:5000/thumbnail.webp?id=1',
+        'https://user:secret@example.com/a.jpg',
+        'https://localhost/a.jpg',
+        'https://nas/a.jpg',
+        'https://example.com/${'x' * 300}',
+        'not a url',
+      ]) {
+        expect(discordImageUrl(url), isEmpty, reason: url);
       }
-      await until(() => fake.presences.length == 2);
+      expect(discordImageUrl('https://p2.bahamut.com.tw/a.jpg'),
+          'https://p2.bahamut.com.tw/a.jpg');
+    });
+
+    test('text respects Discord length limits without splitting emoji', () {
+      expect(discordText('', fallback: '動畫'), '動畫');
+      expect(discordText('A', fallback: '動畫'), '動畫');
+      expect(discordText('x' * 300, fallback: '').length, 128);
+      final emoji = '${'x' * 127}😀';
+      final trimmed = discordText(emoji, fallback: '');
+      expect(trimmed.length, 127);
+      expect(trimmed.endsWith('x'), isTrue);
+      // 速度不合理時當作 1 倍
+      final activity = const DiscordPlayback(
+              sn: '1',
+              title: 'T1',
+              episode: 'E1',
+              position: 10,
+              duration: 20,
+              playing: true,
+              rate: double.nan)
+          .toActivity(now);
+      expect(activity.endMs! - activity.startMs!, 20000);
+    });
+
+    test('change detection: seek, pause, rate and episode, not normal drift',
+        () {
+      const base = DiscordPlayback(
+          sn: '1',
+          title: 'T',
+          episode: 'E1',
+          position: 100,
+          duration: 1000,
+          playing: true);
+      const later = DiscordPlayback(
+          sn: '1',
+          title: 'T',
+          episode: 'E1',
+          position: 110.5,
+          duration: 1000,
+          playing: true);
+      expect(later.differsFrom(base, const Duration(seconds: 10)), isFalse);
+      expect(later.differsFrom(base, const Duration(seconds: 2)), isTrue,
+          reason: 'jumped ahead = seek');
       expect(
-          fake.presences.last['d']['activities'][0]['state'], contains('已暫停'));
-      await Future<void>.delayed(const Duration(milliseconds: 60));
-      expect(fake.presences, hasLength(2));
+          const DiscordPlayback(
+                  sn: '1',
+                  title: 'T',
+                  episode: 'E1',
+                  position: 100,
+                  duration: 1000,
+                  playing: false)
+              .differsFrom(base, Duration.zero),
+          isTrue);
+      expect(
+          const DiscordPlayback(
+                  sn: '1',
+                  title: 'T',
+                  episode: 'E1',
+                  position: 100,
+                  duration: 1000,
+                  playing: true,
+                  rate: 1.5)
+              .differsFrom(base, Duration.zero),
+          isTrue);
+      expect(
+          const DiscordPlayback(
+                  sn: '2',
+                  title: 'T',
+                  episode: 'E2',
+                  position: 0,
+                  duration: 1000,
+                  playing: true)
+              .differsFrom(base, Duration.zero),
+          isTrue);
+      expect(base.differsFrom(null, Duration.zero), isTrue);
+    });
+  });
+
+  group('Authorization', () {
+    test('official authorization stores scoped tokens securely', () async {
+      final presence = await make();
+      await presence.useAccount('http://server', 'Alice');
+      expect(presence.linked, isFalse);
+      expect(presence.status, '尚未連結 Discord');
+      await presence.authorize();
+      expect(sdk.log.take(2).toList(), ['initialize', 'authorize']);
+      expect(presence.linked, isTrue);
+      expect(presence.name, 'Tester-access-a');
+      final all = await storage.readAll();
+      expect(all.keys.single, startsWith('agp-discord-oauth-v1-'));
+      expect(all.values.single, contains('refresh-a'));
+      // 帳號名稱大小寫不分, 同一份
+      await presence.useAccount('http://server', 'alice');
+      expect(presence.linked, isTrue);
+      expect(tokens('x').toString(), isNot(contains('access-x')));
     });
 
-    test('server reconnect resumes the session and republishes presence',
+    test('cancelled or failed authorization leaves the account unlinked',
         () async {
-      gateway.update(playback());
-      await until(() => fake.presences.isNotEmpty);
-      fake.sockets.last.add(jsonEncode({'op': 7}));
-      await until(() => fake.frames.any((f) => f['op'] == 6));
-      final resume = fake.frames.firstWhere((f) => f['op'] == 6)['d'];
-      expect(resume['seq'], 42);
-      expect(resume['session_id'], 'fake-session');
-      await until(() => fake.presences.length == 2);
+      final presence = await make();
+      await presence.useAccount('http://server', 'alice');
+      sdk.authorizeError = const DiscordSdkException('aborted', errorType: 7);
+      await expectLater(
+          presence.authorize(),
+          throwsA(isA<ApiException>()
+              .having((e) => e.message, 'message', '已取消 Discord 授權')));
+      expect(presence.linked, isFalse);
+      expect(presence.authorizing, isFalse);
+      sdk.authorizeError = offline;
+      await expectLater(presence.authorize(), throwsA(isA<ApiException>()));
+      expect(await storage.readAll(), isEmpty);
     });
 
-    test('non-resumable invalid session identifies anew instead of resuming',
+    test('switching accounts during authorization keeps tokens isolated',
         () async {
-      gateway.update(playback());
-      await until(() => fake.presences.isNotEmpty);
-      fake.sockets.last.add(jsonEncode({'op': 9, 'd': false}));
-      await until(
-          () => fake.frames.where((frame) => frame['op'] == 2).length == 2);
-      expect(fake.frames.where((frame) => frame['op'] == 6), isEmpty);
-      await until(() => fake.presences.length == 2);
+      final presence = await make();
+      await presence.useAccount('http://server', 'alice');
+      sdk.pendingAuthorize = Completer();
+      final pending = presence.authorize();
+      await until(() => sdk.log.contains('authorize'));
+      await presence.useAccount('http://server', 'bob');
+      sdk.pendingAuthorize!.complete(tokens('alice'));
+      await expectLater(pending, throwsA(isA<ApiException>()));
+      expect(presence.linked, isFalse, reason: 'bob must not get alice');
+      await presence.useAccount('http://server', 'alice');
+      expect(presence.linked, isTrue, reason: 'alice keeps her own link');
     });
 
-    test('missing heartbeat ACK reconnects; invalid credential stops retries',
+    test('re-authorizing rebuilds the client instead of swapping tokens live',
         () async {
-      gateway.update(playback());
-      await until(() => fake.presences.isNotEmpty);
-      fake.ack = false;
-      await until(() => fake.sockets.length > 1);
-      fake.ack = true;
-      fake.closing.add(fake.sockets.last);
-      await fake.sockets.last.close(4004);
-      await until(() => gateway.invalidToken);
-      final connections = fake.urls.length;
-      gateway.update(playback());
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-      expect(fake.urls, hasLength(connections));
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.isNotEmpty, what: 'first activity');
+      sdk.log.clear();
+      sdk.nextAuthorize = () => tokens('other');
+      await presence.authorize();
+      expect(presence.name, 'Tester-access-other');
+      // 舊帳號那條連線上的動態先清掉, 關掉 client, 再用新的 token 重新連
+      await until(() => sdk.connects.last == 'access-other', what: 'reconnect');
+      expect(sdk.log.indexOf('clear'), lessThan(sdk.log.indexOf('shutdown')));
+      expect(sdk.log.indexOf('shutdown'),
+          lessThan(sdk.log.lastIndexOf('initialize')));
+      await until(() => sdk.activities.length >= 2, what: 'republished');
+      expect(sdk.revoked, isEmpty,
+          reason: 'revoking would also kill the new token of the same user');
     });
+
+    test('unsupported platforms never touch the SDK', () async {
+      final presence = await make(supported: false);
+      await presence.useAccount('http://server', 'alice');
+      expect(presence.supported, isFalse);
+      await expectLater(presence.authorize(), throwsA(isA<ApiException>()));
+      play(presence);
+      await settle(60);
+      expect(sdk.log, isEmpty);
+      expect(await presence.licenseNotices(), isNull);
+    });
+
+    test('Android TV availability disables the feature with an explanation',
+        () async {
+      sdk.availabilityValue =
+          const DiscordSdkAvailability(supported: false, reason: 'television');
+      final presence = await make();
+      await presence.useAccount('http://server', 'alice');
+      await presence.prepare();
+      expect(presence.supported, isFalse);
+      expect(presence.status, contains('Android TV'));
+      await expectLater(presence.authorize(), throwsA(isA<ApiException>()));
+      expect(sdk.initializes, 0);
+    });
+  });
+
+  group('Playback lifecycle', () {
+    test('connects on playback, publishes, pauses, seeks and clears', () async {
+      final presence = await linked();
+      expect(sdk.connects, isEmpty, reason: 'no connection until playback');
+      play(presence);
+      await until(() => sdk.activities.length == 1, what: 'first activity');
+      expect(sdk.connects, ['access-a']);
+      expect(presence.status, '正在顯示播放動態');
+      final first = sdk.activities.single;
+      expect(first.details, '測試動畫');
+      expect(first.state, '第 2 集');
+
+      // 正常往前播: 不重送
+      now = now.add(const Duration(seconds: 3));
+      play(presence, position: 123);
+      await settle();
+      expect(sdk.activities, hasLength(1));
+
+      play(presence, position: 123, playing: false);
+      await until(() => sdk.activities.length == 2, what: 'pause');
+      expect(sdk.activities.last.state, '第 2 集 · 已暫停');
+      expect(sdk.activities.last.endMs, isNull);
+
+      play(presence, position: 600);
+      await until(() => sdk.activities.length == 3, what: 'resume + seek');
+      expect(sdk.activities.last.startMs,
+          now.millisecondsSinceEpoch - 600000);
+
+      play(presence, position: 600, rate: 1.5);
+      await until(() => sdk.activities.length == 4, what: 'speed');
+
+      presence.stopPlayback();
+      await until(() => sdk.clears == 1, what: 'clear');
+      // 閒置後整個 client 關掉 (原生端的回呼輪詢一起停)
+      await until(() => sdk.shutdowns == 1, what: 'idle shutdown');
+      expect(presence.status, '待播放');
+
+      // 再播一次: 建新的 client 重新連線
+      play(presence, position: 700);
+      await until(() => sdk.initializes == 2 && sdk.activities.length == 5,
+          what: 'restart after idle');
+    });
+
+    test('a restart never overlaps the previous client shutting down',
+        () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      sdk.shutdownGate = Completer();
+      presence.stopPlayback();
+      await until(() => sdk.log.contains('shutdown'), what: 'idle shutdown');
+      play(presence, position: 200);
+      await settle(60);
+      expect(sdk.initializes, 1, reason: 'waits for the old client to go away');
+      sdk.shutdownGate!.complete();
+      await until(() => sdk.activities.length == 2, what: 'republished');
+      expect(sdk.log.indexOf('shutdown done'),
+          lessThan(sdk.log.lastIndexOf('initialize')));
+    });
+
+    test('a client lost on the native side is rebuilt', () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      sdk.updateErrors.add(const DiscordSdkException('not_initialized'));
+      play(presence, position: 300);
+      await until(() => sdk.initializes == 2 && sdk.activities.length == 2,
+          what: 'rebuilt client');
+      expect(sdk.activities.last.startMs, now.millisecondsSinceEpoch - 300000);
+    });
+
+    test('rapid updates are coalesced and the latest state wins', () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      for (var i = 1; i <= 20; i++) {
+        play(presence, position: 120.0 + i * 30);
+      }
+      await settle();
+      expect(sdk.activities.length, 2);
+      expect(sdk.activities.last.startMs,
+          now.millisecondsSinceEpoch - (120 + 20 * 30) * 1000);
+    });
+
+    test('automatic next episode replaces the activity without a clear',
+        () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      // 播放頁換集時會先停一下再報新的一集
+      presence.stopPlayback();
+      play(presence, sn: '124', episode: '第 3 集', position: 0);
+      await until(() => sdk.activities.length == 2);
+      expect(sdk.clears, 0);
+      expect(sdk.activities.last.state, '第 3 集');
+    });
+
+    test('disabling the feature clears presence; enabling restores it',
+        () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      await presence.setEnabled(false);
+      await until(() => sdk.clears == 1);
+      play(presence, position: 125);
+      await settle();
+      expect(sdk.activities, hasLength(1));
+      await until(() => sdk.shutdowns == 1, what: 'idle after disable');
+      await presence.setEnabled(true);
+      play(presence, position: 130);
+      await until(() => sdk.activities.length == 2);
+    });
+
+    test('rate limits are respected before retrying', () async {
+      final presence = await linked();
+      sdk.updateErrors.add(const DiscordSdkException('http',
+          errorType: 2, httpStatus: 429, retryable: true, retryAfter: 0.2));
+      play(presence);
+      await until(() => sdk.log.contains('update'));
+      await settle(80);
+      expect(sdk.activities, isEmpty, reason: 'still waiting for Retry-After');
+      now = now.add(const Duration(seconds: 1));
+      play(presence, position: 121);
+      await until(() => sdk.activities.length == 1);
+    });
+
+    test('Chromecast keeps presence after leaving the player, until it ends',
+        () async {
+      final presence = await linked();
+      final cast = TestCast();
+      addTearDown(cast.dispose);
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      cast
+        ..deviceName = '客廳'
+        ..media = CastMedia(
+            sn: '123',
+            source: 'mp4',
+            url: Uri.parse('http://server/video?id=123'),
+            contentType: 'video/mp4',
+            title: '測試動畫',
+            subtitle: '第 2 集',
+            poster: Uri.parse('https://p2.bahamut.com.tw/c.jpg'),
+            duration: 1440)
+        ..playback = CastPlayback.playing
+        ..duration = 1440;
+      cast.position.value = 300;
+      presence.leavePlayback(cast: cast);
+      await until(() => sdk.activities.length == 2, what: 'cast seek');
+      expect(sdk.activities.last.startMs,
+          now.millisecondsSinceEpoch - 300000);
+      expect(sdk.clears, 0);
+      cast
+        ..playback = CastPlayback.paused
+        ..changed();
+      await until(() => sdk.activities.length == 3, what: 'cast pause');
+      expect(sdk.activities.last.state, contains('已暫停'));
+      cast
+        ..deviceName = null
+        ..media = null
+        ..playback = CastPlayback.idle
+        ..changed();
+      await until(() => sdk.clears == 1, what: 'cast ended');
+    });
+
+    test('leaving the player without casting clears presence', () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      presence.leavePlayback(cast: TestCast());
+      await until(() => sdk.clears == 1);
+    });
+  });
+
+  group('Tokens and connection', () {
+    test('expiring token is refreshed and saved before connecting', () async {
+      final presence = await make(preferences: {'agp-discord-presence': true});
+      await presence.useAccount('http://server', 'alice');
+      sdk.nextAuthorize = () => tokens('old', expiresIn: 3600);
+      await presence.authorize();
+      sdk.nextRefresh = () => tokens('new');
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      expect(sdk.refreshes, ['refresh-old']);
+      expect(sdk.connects, ['access-new']);
+      final stored = (await storage.readAll()).values.single;
+      expect(stored, contains('refresh-new'));
+      expect(stored, isNot(contains('refresh-old')));
+    });
+
+    test('token expiration callback refreshes and updates the connection',
+        () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      sdk.nextRefresh = () => tokens('renewed');
+      sdk.emit(const DiscordTokenExpiringEvent());
+      await until(() => sdk.connects.length == 2);
+      expect(sdk.connects.last, 'access-renewed');
+      expect(presence.linked, isTrue);
+    });
+
+    test('revoked authorization unlinks and asks to link again', () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      sdk.refreshError = invalidGrant;
+      sdk.status(DiscordClientStatus.disconnected,
+          DiscordClientError.unexpectedClose, 4004);
+      await until(() => !presence.linked, what: 'unlinked');
+      expect(presence.status, contains('已失效或已被撤銷'));
+      expect(await storage.readAll(), isEmpty);
+      expect(sdk.shutdowns, greaterThan(0));
+    });
+
+    test('network loss reconnects with backoff and republishes', () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      sdk.connectError = offline;
+      sdk.status(DiscordClientStatus.disconnected,
+          DiscordClientError.connectionFailed);
+      await until(() => sdk.connects.length >= 2, what: 'retry');
+      expect(presence.linked, isTrue);
+      sdk.connectError = null;
+      await until(() => sdk.activities.length == 2, what: 'republished');
+      expect(sdk.activities.last, sdk.activities.first);
+    });
+
+    test('unlink revokes, clears presence and deletes local tokens', () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      await presence.unlink();
+      expect(sdk.revoked, ['refresh-a']);
+      expect(sdk.clears, 1);
+      expect(sdk.shutdowns, 1);
+      expect(presence.linked, isFalse);
+      expect(await storage.readAll(), isEmpty);
+    });
+
+    test('logging out or switching accounts clears presence and isolates tokens',
+        () async {
+      final presence = await linked();
+      play(presence);
+      await until(() => sdk.activities.length == 1);
+      await presence.useAccount('http://server', 'bob');
+      expect(sdk.clears, 1);
+      expect(sdk.shutdowns, 1, reason: 'alice\'s token leaves the SDK');
+      expect(presence.linked, isFalse);
+      play(presence);
+      await settle(60);
+      expect(sdk.connects, hasLength(1), reason: 'bob is not linked');
+      await presence.useAccount('http://other-server', 'alice');
+      expect(presence.linked, isFalse, reason: 'per server, too');
+      await presence.useAccount('http://server', 'alice');
+      expect(presence.linked, isTrue);
+    });
+  });
+
+  group('Legacy migration', () {
+    test('old Gateway user tokens are deleted once and never reused', () async {
+      final legacyA = 'agp-discord-${'a' * 64}';
+      final legacyB = 'agp-discord-${'0123456789abcdef' * 4}';
+      final presence = await make(stored: {
+        legacyA: '{"token":"fake-user-token","name":"old"}',
+        legacyB: '{"token":"fake-user-token-2","name":"old"}',
+        'unrelated': 'keep',
+      }, preferences: {
+        'agp-discord-presence': true,
+        'agp-discord-account': 'alice',
+      });
+      await presence.useAccount('http://server', 'alice');
+      final all = await storage.readAll();
+      expect(all.keys, ['unrelated']);
+      expect(presence.linked, isFalse);
+      expect(presence.needsRelink, isTrue);
+      expect(presence.status, contains('重新連結'));
+      expect(webDataCleared, 1);
+      expect(sdk.log, isEmpty, reason: 'legacy tokens never reach the SDK');
+      expect(prefs.discordLegacyPurged, isTrue);
+
+      await presence.authorize();
+      expect(presence.needsRelink, isFalse);
+      await presence.useAccount('http://server', 'bob');
+      expect(webDataCleared, 1, reason: 'migration runs once');
+    });
+
+    test('fresh installs migrate silently', () async {
+      final presence = await make();
+      await presence.useAccount('http://server', 'alice');
+      expect(presence.needsRelink, isFalse);
+      expect(prefs.discordLegacyPurged, isTrue);
+    });
+  });
+
+  test('app termination clears presence and disconnects', () async {
+    final presence = await linked();
+    play(presence);
+    await until(() => sdk.activities.length == 1);
+    presence.didChangeAppLifecycleState(AppLifecycleState.detached);
+    await until(() => sdk.clears == 1 && sdk.disconnects == 1);
   });
 }

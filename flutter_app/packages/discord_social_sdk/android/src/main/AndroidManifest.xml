@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The authorization callback activity (com.discord.socialsdk.AuthenticationActivity)
+         needs the app-specific discord-<application id> scheme, so its intent filter is
+         added to the app manifest by tool/prepare_platforms.sh. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+</manifest>

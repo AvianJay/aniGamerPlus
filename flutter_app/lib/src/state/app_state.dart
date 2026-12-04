@@ -146,9 +146,9 @@ class AppState extends ChangeNotifier {
   // --------------------------------------------------------------- 伺服器設定
 
   Future<void> setServer(String url) async {
-    await discord.forget(bestEffort: true);
     client.baseUrl = url;
     await prefs.setServer(client.baseUrl);
+    // 換伺服器就是換一組帳號: 動態清掉, 改讀這台伺服器那一份 Discord 連結
     await discord.useAccount(client.baseUrl, '');
     await refreshAll();
   }
@@ -246,7 +246,6 @@ class AppState extends ChangeNotifier {
       // token 過期了
       await prefs.clearToken();
       client.token = null;
-      await discord.forget(bestEffort: true);
     }
     await discord.useAccount(client.baseUrl, currentUser?.username ?? '');
   }
@@ -639,11 +638,6 @@ class AppState extends ChangeNotifier {
     // 進度是一個帳號一份, 換人登入別把上一個人的紀錄合併進來
     await _clearWatchTimes();
     await refreshAll();
-    if (loggedIn) {
-      try {
-        await discord.unlock(client, password);
-      } catch (_) {/* Sync failure must not make server login fail. */}
-    }
   }
 
   /// 掃碼設定送來的: 位址 (跟有填的話, 登入拿到的 token) 已經在送來的那一刻
@@ -651,9 +645,9 @@ class AppState extends ChangeNotifier {
   /// 不必讓它等這一邊把整份片庫重新拉一遍.
   Future<void> applyRemoteSetup(
       {required String server, String token = ''}) async {
-    await discord.forget(bestEffort: true);
     client.baseUrl = server;
     await prefs.setServer(client.baseUrl);
+    await discord.useAccount(client.baseUrl, '');
     if (token.isNotEmpty) {
       client.token = token;
       await prefs.setToken(token);
@@ -664,7 +658,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
-    await discord.forget(bestEffort: true);
+    // 先清掉這個帳號的動態; 它的 Discord 連結留著, 下次登入同一個帳號還能用
+    await discord.useAccount(client.baseUrl, '');
     await client.logout();
     await prefs.clearToken();
     currentUser = null;

@@ -1,0 +1,24 @@
+name: discord_social_sdk
+description: >-
+  Flutter bindings for the official Discord Social SDK (account linking and
+  Rich Presence) on Android and iOS. The proprietary SDK binaries are not part
+  of this package; see docs/discord-social-sdk.md.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+  flutter: '>=3.27.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: tw.avianjay.discord_social_sdk
+        pluginClass: DiscordSocialSdkPlugin
+      ios:
+        pluginClass: DiscordSocialSdkPlugin

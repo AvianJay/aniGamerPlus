@@ -1,0 +1,35 @@
+{
+  "_comment": "Pinned Discord Social SDK files. The SDK itself is proprietary and is never committed; see docs/discord-social-sdk.md.",
+  "version": "1.11.24259",
+  "archives": {
+    "original": {
+      "name": "DiscordSocialSdk-1.11.24259.zip",
+      "sha256": "5a42c7b0f8b192ad7ddc470c3fae4d206f12c726c1e4012cab2eb56836f02306"
+    },
+    "android": {
+      "name": "discord_social_sdk-1.11.24259-android.zip",
+      "sha256": "8215585c9b1c7a920bfdb296ecc8ac9badc9a6e0b1efc3302905c4b9668fc132"
+    },
+    "ios": {
+      "name": "discord_social_sdk-1.11.24259-ios.zip",
+      "sha256": "780e720ed64456c85f73e979ccfff343d21333618a4739d7510f6c60e3948ae7"
+    }
+  },
+  "files": {
+    "discord_social_sdk/License-Notices.txt": "e8afa66340c225431e69768543cc34a7240f3494a9d759189fe118620ea8eebf",
+    "discord_social_sdk/lib/release/discord_partner_sdk.aar": "ea4c080cc7c5ddeccab58f3bdf5682a3e18a7a84a815bb0f33609bfcafba3f99",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/Info.plist": "bb227b40a5adb4e4a02447b46a91b7a0fe28c9d238fbb80e19b7215c7ae3f431",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64-simulator/discord_partner_sdk.framework/Headers/cdiscord.h": "70b26b89ce0d7708e63ed05f9900de0f1e419fcae940884c1e01c34d0ac076a2",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64-simulator/discord_partner_sdk.framework/Headers/discord_partner_sdk.h": "b049099dab197146011b3ceecc823ec25fdbbda7a37ea1584be8e472501a390b",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64-simulator/discord_partner_sdk.framework/Headers/discordpp.h": "ae07d992c03a73dc3d45a02eb9a7c58e511688a73f010049cd1ce1c6e1ee4691",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64-simulator/discord_partner_sdk.framework/Info.plist": "944680f27e069a075a5e040d1d08f67923f84446038c95bce329d75401106800",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64-simulator/discord_partner_sdk.framework/Modules/module.modulemap": "48879037011d015ad2c9802fdc478862785ba073e7f96dfdf6c0865b6075a542",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64-simulator/discord_partner_sdk.framework/discord_partner_sdk": "b4e94f6d8f1cbf796667b11f24ac5fe3adfd68083553191470033124730f2c1a",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/Headers/cdiscord.h": "70b26b89ce0d7708e63ed05f9900de0f1e419fcae940884c1e01c34d0ac076a2",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/Headers/discord_partner_sdk.h": "b049099dab197146011b3ceecc823ec25fdbbda7a37ea1584be8e472501a390b",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/Headers/discordpp.h": "ae07d992c03a73dc3d45a02eb9a7c58e511688a73f010049cd1ce1c6e1ee4691",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/Info.plist": "0509774922115b21c4586ef64983274dca3a6755c3037a4b677b7a1522ea95c8",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/Modules/module.modulemap": "48879037011d015ad2c9802fdc478862785ba073e7f96dfdf6c0865b6075a542",
+    "discord_social_sdk/lib/release/discord_partner_sdk.xcframework/ios-arm64/discord_partner_sdk.framework/discord_partner_sdk": "445e2261b7f001d04f6b467b982e899ce173dc03894bc7a185ce6cebc3a5509f"
+  }
+}

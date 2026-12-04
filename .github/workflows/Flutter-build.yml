@@ -12,6 +12,14 @@
 #
 # Every push to master also refreshes the `nightly` prerelease (see the nightly
 # job), which is what the app's built-in updater follows on its nightly channel.
+#
+# Discord playback presence uses the official Discord Social SDK, which is
+# proprietary and must not be committed or republished. Each native build
+# downloads the pinned per-platform archive from a private URL held in
+# repository secrets, verifies its SHA-256 before extracting it, and checks that
+# the result actually contains the SDK. The SDK is deliberately not cached:
+# Actions caches of a public repository can be restored by pull-request runs.
+# See docs/discord-social-sdk.md for the secrets.
 
 name: aniGamerPlus Flutter App
 
@@ -75,8 +83,42 @@ jobs:
       - name: AAB updater exclusion tests
         run: flutter test --dart-define=APP_UPDATER=false test/app_updater_build_test.dart
 
+  # Native builds need the private Discord Social SDK archives. Pull requests do
+  # not get repository secrets (forks, Dependabot): their native builds are
+  # skipped rather than producing an app without Discord support. Everything
+  # else fails loudly when the secrets are missing.
+  discord-sdk:
+    runs-on: ubuntu-latest
+    outputs:
+      available: ${{ steps.check.outputs.available }}
+    steps:
+      - id: check
+        env:
+          ANDROID_URL: ${{ secrets.DISCORD_SOCIAL_SDK_ANDROID_URL }}
+          ANDROID_SHA256: ${{ secrets.DISCORD_SOCIAL_SDK_ANDROID_SHA256 }}
+          IOS_URL: ${{ secrets.DISCORD_SOCIAL_SDK_IOS_URL }}
+          IOS_SHA256: ${{ secrets.DISCORD_SOCIAL_SDK_IOS_SHA256 }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${ANDROID_URL}" ]] || missing+=(DISCORD_SOCIAL_SDK_ANDROID_URL)
+          [[ -n "${ANDROID_SHA256}" ]] || missing+=(DISCORD_SOCIAL_SDK_ANDROID_SHA256)
+          [[ -n "${IOS_URL}" ]] || missing+=(DISCORD_SOCIAL_SDK_IOS_URL)
+          [[ -n "${IOS_SHA256}" ]] || missing+=(DISCORD_SOCIAL_SDK_IOS_SHA256)
+          if [[ ${#missing[@]} -eq 0 ]]; then
+            echo "available=true" >> "${GITHUB_OUTPUT}"
+          elif [[ "${EVENT}" == "pull_request" ]]; then
+            echo "::warning title=Discord Social SDK unavailable::Repository secrets are not available to this pull request, so the Android and iOS builds are skipped (no artifacts without Discord support)."
+            echo "available=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error title=Discord Social SDK not configured::Missing repository secrets: ${missing[*]}. See docs/discord-social-sdk.md."
+            exit 1
+          fi
+
   android:
-    needs: analyze
+    needs: [analyze, discord-sdk]
+    if: needs.discord-sdk.outputs.available == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -92,7 +134,17 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Install the Discord Social SDK (Android)
+        env:
+          DISCORD_SOCIAL_SDK_ANDROID_URL: ${{ secrets.DISCORD_SOCIAL_SDK_ANDROID_URL }}
+          DISCORD_SOCIAL_SDK_ANDROID_SHA256: ${{ secrets.DISCORD_SOCIAL_SDK_ANDROID_SHA256 }}
+          DISCORD_SOCIAL_SDK_AUTH_HEADER: ${{ secrets.DISCORD_SOCIAL_SDK_AUTH_HEADER }}
+        run: python3 tool/discord_social_sdk.py install --platform android
+
       - name: Generate the platform shell
+        env:
+          # Optional repository variable; the script defaults to the project's app.
+          DISCORD_APPLICATION_ID: ${{ vars.DISCORD_APPLICATION_ID }}
         run: bash tool/prepare_platforms.sh
 
       - name: Restore the Android signing key
@@ -136,6 +188,35 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: flutter build appbundle --release --build-number "${GITHUB_RUN_NUMBER}" --dart-define=APP_UPDATER=false
 
+      # A build that silently lost the SDK, its JNI bridge or the OAuth callback
+      # would look fine until someone tried to link Discord on a phone.
+      - name: Check Discord Social SDK integration
+        env:
+          DISCORD_APPLICATION_ID: ${{ vars.DISCORD_APPLICATION_ID }}
+        run: |
+          set -euo pipefail
+          APP_ID="${DISCORD_APPLICATION_ID:-1555902211140231211}"
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          AAB=build/app/outputs/bundle/release/app-release.aab
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            for lib in libdiscord_partner_sdk.so libagp_discord_bridge.so; do
+              unzip -l "${APK}" "lib/${abi}/${lib}" > /dev/null || { echo "::error::${lib} missing for ${abi} in the APK"; exit 1; }
+              unzip -l "${AAB}" "base/lib/${abi}/${lib}" > /dev/null || { echo "::error::${lib} missing for ${abi} in the AAB"; exit 1; }
+            done
+          done
+          AAPT2="$(ls -d "${ANDROID_HOME}"/build-tools/*/ | sort -V | tail -n1)aapt2"
+          MANIFEST="$("${AAPT2}" dump xmltree --file AndroidManifest.xml "${APK}")"
+          grep -q "com.discord.socialsdk.AuthenticationActivity" <<< "${MANIFEST}"
+          grep -q "discord-${APP_ID}" <<< "${MANIFEST}" || { echo "::error::OAuth callback scheme discord-${APP_ID} missing"; exit 1; }
+          if grep -q -E "RECORD_AUDIO|FOREGROUND_SERVICE_MICROPHONE|BLUETOOTH_CONNECT" <<< "${MANIFEST}"; then
+            echo "::error::voice-only permissions from the SDK were not removed"; exit 1
+          fi
+          echo "Discord Social SDK, JNI bridge and OAuth callback are present."
+
+      - name: Remove the Discord Social SDK from the workspace
+        if: always()
+        run: rm -rf packages/discord_social_sdk/android/third_party
+
       - name: Name the artifacts
         run: |
           set -euo pipefail
@@ -174,7 +255,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   ios:
-    needs: analyze
+    needs: [analyze, discord-sdk]
+    if: needs.discord-sdk.outputs.available == 'true'
     runs-on: macos-latest
 
     steps:
@@ -200,7 +282,16 @@ jobs:
             -o "${RUNNER_TEMP}/download-file-store-tests"
           "${RUNNER_TEMP}/download-file-store-tests"
 
+      - name: Install the Discord Social SDK (iOS)
+        env:
+          DISCORD_SOCIAL_SDK_IOS_URL: ${{ secrets.DISCORD_SOCIAL_SDK_IOS_URL }}
+          DISCORD_SOCIAL_SDK_IOS_SHA256: ${{ secrets.DISCORD_SOCIAL_SDK_IOS_SHA256 }}
+          DISCORD_SOCIAL_SDK_AUTH_HEADER: ${{ secrets.DISCORD_SOCIAL_SDK_AUTH_HEADER }}
+        run: python3 tool/discord_social_sdk.py install --platform ios
+
       - name: Generate the platform shell
+        env:
+          DISCORD_APPLICATION_ID: ${{ vars.DISCORD_APPLICATION_ID }}
         run: bash tool/prepare_platforms.sh
 
       - name: Build
@@ -235,6 +326,17 @@ jobs:
           test -d "${EXT}" || { echo "no widget extension at ${EXT}"; exit 1; }
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${EXT}/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :NSSupportsLiveActivities' "${APP}/Info.plist"
+          # Discord Social SDK: the embedded framework, the plugin, and the
+          # discord-<application id> OAuth callback scheme.
+          APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :AGPDiscordApplicationId' "${APP}/Info.plist")"
+          test -f "${APP}/Frameworks/discord_partner_sdk.framework/discord_partner_sdk" \
+            || { echo "::error::discord_partner_sdk.framework is not embedded"; exit 1; }
+          lipo -info "${APP}/Frameworks/discord_partner_sdk.framework/discord_partner_sdk"
+          test -d "${APP}/Frameworks/discord_social_sdk.framework" \
+            || { echo "::error::the discord_social_sdk plugin is not embedded"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "${APP}/Info.plist" | grep -q "discord-${APP_ID}" \
+            || { echo "::error::OAuth callback scheme discord-${APP_ID} missing"; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :LSApplicationQueriesSchemes' "${APP}/Info.plist" | grep -qx '[[:space:]]*discord'
 
       - name: Package the IPA
         run: |
@@ -250,6 +352,10 @@ jobs:
           rm -rf Payload
           echo "IPA_NAME=${IPA}" >> "${GITHUB_ENV}"
           ls -lh "${IPA}"
+
+      - name: Remove the Discord Social SDK from the workspace
+        if: always()
+        run: rm -rf packages/discord_social_sdk/ios/Frameworks
 
       - name: Upload the IPA
         uses: actions/upload-artifact@v4

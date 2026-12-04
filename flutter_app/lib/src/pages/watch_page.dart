@@ -635,7 +635,9 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     _cancelOpeningPrefetch();
     _pauseRefreshTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
-    state.discord.stopPlayback();
+    // 投放還在進行的話, Discord 動態改跟著電視, 投放結束才清掉
+    state.discord
+        .leavePlayback(cast: _castSupported && _chromecasting ? cast : null);
     _clock.removeListener(_onIntroClock);
     _idleTimer?.cancel();
     _flashTimer?.cancel();

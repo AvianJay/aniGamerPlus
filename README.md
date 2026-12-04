@@ -703,6 +703,8 @@ def create_plugin(settings):
 
 詳細說明見 [flutter_app/README.md](flutter_app/README.md).
 
+App 的 Discord 播放動態使用 Discord 官方的 Discord Social SDK 與 OAuth2 授權 (舊版的 Discord 帳號登入與伺服器加密同步已移除, 伺服器會自動清掉舊資料, `/user/discord` 改為回傳 410). SDK 不在 repo 裡, 自行建置或設定 CI 前請看 [docs/discord-social-sdk.md](docs/discord-social-sdk.md).
+
 ### iOS 下載修正（此 fork）
 
 sideload 用共用／萬用憑證重簽的安裝, 下載會在收尾時失敗:

@@ -22,10 +22,11 @@ dependencies:
 
   cached_network_image: ^3.4.1
   crypto: ^3.0.6
-  cryptography: ^2.9.0
-  cryptography_flutter: ^2.3.4
+  # Discord 播放動態: 官方 Discord Social SDK (本機外掛, SDK 本體另外安裝,
+  # 見 docs/discord-social-sdk.md). OAuth token 放在系統安全儲存區.
+  discord_social_sdk:
+    path: packages/discord_social_sdk
   flutter_secure_storage: ^11.2.0
-  webview_flutter: ^4.14.1
 
   # 播放器 (mp4 + HLS 邊看邊下載)
   video_player: ">=2.8.0 <3.0.0"

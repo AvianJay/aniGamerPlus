@@ -7,6 +7,13 @@
 !/packages/background_download/lib/
 !/packages/airplay_route/lib/
 !/packages/cast_keepalive/lib/
+!/packages/discord_social_sdk/lib/
+
+# Discord Social SDK 是專有的二進位檔, 不能放進 repo: 由
+# tool/discord_social_sdk.py 安裝到外掛裡這兩個地方 (見 docs/discord-social-sdk.md)
+/packages/discord_social_sdk/android/third_party/
+/packages/discord_social_sdk/android/.cxx/
+/packages/discord_social_sdk/ios/Frameworks/
 
 # Flutter / Dart
 .dart_tool/

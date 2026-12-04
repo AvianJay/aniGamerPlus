@@ -124,6 +124,18 @@ class Prefs {
   Future<void> setDiscordPresence(bool value) =>
       _sp.setBool('agp-discord-presence', value);
 
+  /// 舊版 (Gateway + 使用者 token) 留在裝置上的 Discord 登入資料清過了沒
+  bool get discordLegacyPurged =>
+      _sp.getBool('agp-discord-legacy-purged-v1') ?? false;
+  Future<void> setDiscordLegacyPurged(bool value) =>
+      _sp.setBool('agp-discord-legacy-purged-v1', value);
+
+  /// 清掉舊版登入之後, 設定頁要提醒一次「請用官方授權重新連結」
+  bool get discordLegacyNotice =>
+      _sp.getBool('agp-discord-legacy-notice') ?? false;
+  Future<void> setDiscordLegacyNotice(bool value) =>
+      _sp.setBool('agp-discord-legacy-notice', value);
+
   bool get danmakuOn => _sp.getBool('agp-danmaku') ?? true;
   Future<void> setDanmakuOn(bool value) => _sp.setBool('agp-danmaku', value);
 

@@ -1,0 +1,119 @@
+// Android side of the Discord Social SDK plugin.
+//
+// The official discord_partner_sdk.aar is proprietary and not in git.
+// tool/discord_social_sdk.py installs it into third_party/m2 (a local Maven
+// layout, so the AAR stays unmodified and its prefab headers/JNI libraries are
+// consumed as Discord ships them). The build stops with a clear error when the
+// pinned SDK is missing instead of producing an app without Discord support.
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+
+group = "tw.avianjay.discord_social_sdk"
+version = "1.0"
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath("com.android.tools.build:gradle:8.9.1")
+    }
+}
+
+def sdkLock = new JsonSlurper().parse(file("../sdk.lock.json"))
+def sdkVersion = sdkLock.version as String
+def sdkRepo = file("third_party/m2")
+def sdkAar = new File(sdkRepo,
+        "com/discord/socialsdk/discord_partner_sdk/${sdkVersion}/discord_partner_sdk-${sdkVersion}.aar")
+def sdkHelp = "Install it with `python3 tool/discord_social_sdk.py install --platform android` " +
+        "from flutter_app/ (see docs/discord-social-sdk.md)."
+if (!sdkAar.isFile()) {
+    throw new GradleException(
+            "Discord Social SDK ${sdkVersion} for Android is not installed (${sdkAar}). ${sdkHelp}")
+}
+def expectedSha = sdkLock.files["discord_social_sdk/lib/release/discord_partner_sdk.aar"] as String
+def digest = MessageDigest.getInstance("SHA-256")
+sdkAar.withInputStream { input ->
+    byte[] buffer = new byte[1 << 20]
+    int read
+    while ((read = input.read(buffer)) > 0) digest.update(buffer, 0, read)
+}
+def actualSha = digest.digest().collect { String.format("%02x", it) }.join()
+if (actualSha != expectedSha) {
+    throw new GradleException(
+            "The installed Discord Social SDK AAR does not match sdk.lock.json. ${sdkHelp}")
+}
+
+// Gradle resolves the AAR from the projects that consume this plugin too (the
+// app), so the local repository is added everywhere, but only for Discord's group.
+rootProject.allprojects {
+    repositories {
+        exclusiveContent {
+            forRepository {
+                maven {
+                    name = "DiscordSocialSdkLocal"
+                    url = sdkRepo.toURI()
+                }
+            }
+            filter { includeGroup("com.discord.socialsdk") }
+        }
+    }
+}
+
+apply plugin: "com.android.library"
+
+android {
+    namespace = "tw.avianjay.discord_social_sdk"
+    compileSdk = 36
+
+    // Build the bridge with the same NDK as the app (flutter.ndkVersion).
+    def appAndroid = rootProject.findProject(":app")?.extensions?.findByName("android")
+    if (appAndroid?.ndkVersion) {
+        ndkVersion = appAndroid.ndkVersion
+    }
+
+    defaultConfig {
+        // The Social SDK supports Android 7.0 (API 24) and later.
+        minSdk = 24
+        consumerProguardFiles("consumer-rules.pro")
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_static"
+            }
+        }
+    }
+
+    buildFeatures {
+        prefab = true
+        buildConfig = false
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    sourceSets {
+        main {
+            // License-Notices.txt from the SDK archive, shown on the licenses page.
+            assets.srcDirs += "third_party/assets"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+}
+
+dependencies {
+    implementation("com.discord.socialsdk:discord_partner_sdk:${sdkVersion}@aar")
+    // Required by the SDK's Client::Authorize on Android (browser fallback).
+    implementation("androidx.browser:browser:1.8.0")
+    // AuthenticationActivity uses WindowCompat from androidx.core.
+    implementation("androidx.core:core:1.13.1")
+    implementation("androidx.annotation:annotation:1.9.1")
+}

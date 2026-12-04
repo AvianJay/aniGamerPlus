@@ -50,23 +50,21 @@ AniSkip；查不到時依設定使用彈幕建議。
 
 ### Discord 播放動態
 
-入口在「我的 → App 偏好設定 → Discord 播放動態」，預設關閉。
-手機在 Discord WebView 登入後，播放時由裝置連線，顯示作品、集數、進度與暫停狀態。
-封面取得失敗不影響播放；離開播放器會清除動態，連看下一集可沿用連線。
-實作參考 [Kizzy](https://github.com/dead8309/Kizzy)，使用自行登入的 Discord 帳號連線；
-這是非官方帳號整合，可能受到 Discord 的帳號或介面限制。
+入口在「我的 → App 偏好設定 → Discord 播放動態」。用 Discord 官方的
+**Discord Social SDK** 與 OAuth2 授權連結帳號 (有裝 Discord App 就在 App 裡授權,
+沒有就開瀏覽器), 播放時顯示「正在觀看 aniGamerPlus」: 作品、集數、封面、
+開始/結束時間, 暫停時標示「已暫停」. 不使用 Discord 使用者 token, 也沒有 WebView 登入.
 
-有登入 aniGamerPlus 伺服器帳號時，可輸入該帳號的密碼加密同步。
-加密在用戶端完成（PBKDF2-SHA256、600,000 次、AES-256-GCM），
-伺服器的 `/user/discord` 只保存密文；每個帳號只能讀寫自己的資料。
-換裝置時可在設定頁解鎖，也會在輸入伺服器密碼登入時嘗試還原。
-裝置上的 Discord 登入保存在系統安全儲存區，伺服器密碼不會被保存。
-改密碼或管理員重設密碼會清除舊密文，之後需重新同步。
+* token 只存在這台裝置的安全儲存區, 依「伺服器 + 帳號」分開; 不會上傳到伺服器,
+  也不會傳給電視. 換帳號、登出時動態一起清掉.
+* 只在換集、暫停/繼續、跳轉、倍速改變時更新, 兩次之間至少 5 秒.
+  離開播放頁就清除; 還在 Chromecast 投放的話改跟著電視, 投放結束才清.
+* Android TV 沒有官方可用的授權方式, 電視版不提供這個功能.
+* 舊版的 Discord 登入 (WebView、伺服器加密同步、傳送到電視) 已移除;
+  更新後舊資料會自動刪除, 需要重新連結一次.
 
-Android TV 使用手機登入：先在手機連上電視遙控器，再到 Discord 設定選「傳送到電視」。
-傳送使用每條配對連線的臨時 X25519 金鑰與 AES-GCM 加密，並拒絕密文重播。
-雙方均需使用更新後的 App；不會透過遙控通道傳送明文 Discord 憑證。
-未開啟伺服器帳號功能時，仍可在手機使用動態與傳送到電視，但不提供伺服器同步。
+SDK 是 Discord 的專有檔案, 不在 repo 裡. 建置前要先安裝, 細節 (Developer Portal 設定、
+SDK 下載與檢查、CI 的 secrets、限制) 見 [docs/discord-social-sdk.md](../docs/discord-social-sdk.md).
 
 ### 離線下載怎麼運作
 
@@ -183,8 +181,13 @@ repo 裡只會變成沒人維護的死碼. 第一次要先產生一次:
 
 ```bash
 cd flutter_app
+# Discord Social SDK (從 Discord Developer Portal 下載, 不進版控)
+python3 tool/discord_social_sdk.py install --zip ~/Downloads/DiscordSocialSdk-1.11.24259.zip
 bash tool/prepare_platforms.sh
 ```
+
+沒裝 SDK 的話 `flutter analyze` / `flutter test` 照常, 但 Android / iOS 建置會直接報錯
+(不會默默做出少了 Discord 功能的版本). 見 [docs/discord-social-sdk.md](../docs/discord-social-sdk.md).
 
 這支會 `flutter create` 一份樣板搬進來, 然後補上這個 App 需要的東西:
 
@@ -194,6 +197,9 @@ bash tool/prepare_platforms.sh
 * `MainActivity.kt`: `agp/device` 通道 —— 這台是不是電視、裝置名稱 (配對時顯示),
   以及電視等手機廣播時要拿的 Wi-Fi MulticastLock (`CHANGE_WIFI_MULTICAST_STATE`).
 * `Info.plist`: ATS 例外、區網存取說明、背景播放聲音、橫向.
+* Discord Social SDK: 授權回呼的 `discord-<應用程式 ID>` scheme (Android 的
+  `AuthenticationActivity`、iOS 的 `CFBundleURLTypes`), 並移除 SDK 為語音帶進來的
+  麥克風/藍牙權限. 應用程式 ID 可用 `DISCORD_APPLICATION_ID` 換掉.
 
 然後就是一般的 Flutter 流程:
 
@@ -223,6 +229,8 @@ lib/
 `.github/workflows/Flutter-build.yml`:
 
 * `analyze` —— `flutter analyze`
+* `discord-sdk` —— 檢查 Discord Social SDK 的 secrets; PR 拿不到 secrets 時略過下面兩個原生建置,
+  其他情況缺了就失敗 (見 [docs/discord-social-sdk.md](../docs/discord-social-sdk.md))
 * `android` —— APK + AAB, 用 repository secrets 裡的 release 金鑰簽 (PR 沒有 secrets 時退回 debug 金鑰)。AAB 以 `APP_UPDATER=false` 編譯，不含 App 內更新入口、啟動時檢查、APK 安裝權限與更新用的 FileProvider
 * `ios` —— 未簽名的 IPA, 要靠 sideloader 自己簽
 * `nightly` —— master 每次推送, 把 APK / AAB / IPA 以固定檔名換進 `nightly` prerelease
