@@ -208,7 +208,10 @@ class PluginEvents final : public agp_discord::Events {
     // Answer the pending authorize here instead of relying on the SDK to call
     // back (e.g. the user never came back from the Discord app). A late SDK
     // callback finds no pending result and is ignored.
-    FlutterResult waiting = _authorizeRequest != 0 ? [self take:_authorizeRequest] : nil;
+    // Not a ternary: in Objective-C++ nil is nullptr, which a block type does
+    // not convert to inside a conditional expression.
+    FlutterResult waiting = nil;
+    if (_authorizeRequest != 0) waiting = [self take:_authorizeRequest];
     if (waiting) {
       agp_discord::Outcome aborted;
       aborted.ok = false;
