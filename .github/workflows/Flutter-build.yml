@@ -93,6 +93,9 @@ jobs:
       available: ${{ steps.check.outputs.available }}
     steps:
       - id: check
+        # This job has no checkout, so the workflow-level flutter_app default
+        # directory does not exist here; the gate only reads its own env.
+        working-directory: ${{ github.workspace }}
         env:
           ANDROID_URL: ${{ secrets.DISCORD_SOCIAL_SDK_ANDROID_URL }}
           ANDROID_SHA256: ${{ secrets.DISCORD_SOCIAL_SDK_ANDROID_SHA256 }}
