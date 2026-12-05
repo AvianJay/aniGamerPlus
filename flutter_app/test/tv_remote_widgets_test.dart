@@ -375,7 +375,7 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('電視上在播的時候: 進度條拖到哪就跳到哪', (tester) async {
+    testWidgets('電視上在播的時候: 進度條拖到哪就跳到哪, 輕點要開設定才跳', (tester) async {
       await open(tester);
       remote.device = const TvDevice(id: 'tv-1', name: '客廳電視', host: 'x');
       remote.tvServer = 'http://localhost:12345';
@@ -391,8 +391,31 @@ void main() {
       await tester.pump();
       expect(find.text('葬送的芙莉蓮'), findsOneWidget);
 
+      // 預設輕點不跳: 太容易誤觸
+      expect(state.prefs.playerTapSeek, isFalse);
       final slider = find.byKey(const ValueKey('remote-seek'));
       final box = tester.getRect(slider);
+      await tester.tapAt(Offset(box.center.dx, box.center.dy));
+      await tester.pump();
+      expect(remote.sent.where((sent) => sent.startsWith('seek')), isEmpty);
+      expect(tester.widget<Slider>(slider).value, 0);
+
+      // 拖曳照樣跳, 而且是從目前位置往後拖, 不是先跳到手指按下的地方
+      await tester.drag(slider, const Offset(100, 0));
+      await tester.pump();
+      final dragged =
+          remote.sent.singleWhere((sent) => sent.startsWith('seek'));
+      final draggedTo = int.parse(dragged.split(' ').last);
+      expect(draggedTo, greaterThan(0));
+      expect(draggedTo, lessThan(450));
+
+      // 設定開了才點哪跳哪
+      remote.sent.clear();
+      await state.savePref(() => state.prefs.setPlayerTapSeek(true));
+      // Prefs 在同一個檔案的測試之間共用, 別把開著的設定留給下一個
+      addTearDown(() => state.prefs.setPlayerTapSeek(false));
+      remote.show(TvRemotePhase.connected);
+      await tester.pump();
       await tester.tapAt(Offset(box.center.dx, box.center.dy));
       await tester.pump();
       final seek = remote.sent.singleWhere((sent) => sent.startsWith('seek'));

@@ -114,6 +114,12 @@ class Prefs {
   Future<void> setPlayerLevelGestures(bool value) =>
       _sp.setBool('agp-player-level-gestures', value);
 
+  /// 輕點進度條就跳到點的位置 (播放頁跟遙控電視頁都是). 太容易誤觸, 預設關,
+  /// 只能拖曳. 這是新的鍵, 舊版升上來的人沒存過它, 一樣從關的開始.
+  bool get playerTapSeek => _sp.getBool('agp-player-tap-seek') ?? false;
+  Future<void> setPlayerTapSeek(bool value) =>
+      _sp.setBool('agp-player-tap-seek', value);
+
   double get rate => _sp.getDouble('agp-rate') ?? 1.0;
   Future<void> setRate(double value) => _sp.setDouble('agp-rate', value);
 

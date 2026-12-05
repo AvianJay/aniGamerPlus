@@ -131,6 +131,13 @@ class _AppPrefsPageState extends State<AppPrefsPage> {
               onChanged: (value) =>
                   _save(() => prefs.setPlayerLevelGestures(value)),
             ),
+          if (!Device.tv)
+            SwitchListTile(
+              title: const Text('輕點進度條跳轉'),
+              subtitle: const Text('開啟後點進度條上的位置會直接跳過去。預設關閉，只能拖曳調整。'),
+              value: prefs.playerTapSeek,
+              onChanged: (value) => _save(() => prefs.setPlayerTapSeek(value)),
+            ),
           SwitchListTile(
             title: const Text('自動播放下一集'),
             subtitle: const Text('一集播完之後倒數 8 秒接下一集'),

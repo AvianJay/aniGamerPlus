@@ -208,7 +208,7 @@ const List<PlayerChoice<double>> kDanmakuSpeeds = [
 const List<List<String>> kGestureHelp = [
   ['輕點畫面', '顯示 / 收起控制列'],
   ['左右滑動', '快轉 / 倒退 (整個畫面 = 120 秒)'],
-  ['拖曳進度條', '調整進度，輕點不會跳轉'],
+  ['拖曳進度條', '調整進度 (輕點跳轉需在設定開啟)'],
   ['左半邊上下滑', '畫面亮度 (需開啟上下滑動設定)'],
   ['右半邊上下滑', '音量 (需開啟上下滑動設定)'],
   ['連點兩下中央', '播放 / 暫停'],
@@ -4875,7 +4875,10 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
             ),
             child: Slider(
               key: const ValueKey('player-timeline'),
-              allowedInteraction: SliderInteraction.slideOnly,
+              // 預設只能拖: 點一下不動. 設定裡開了「輕點進度條跳轉」才點哪跳哪.
+              allowedInteraction: prefs.playerTapSeek
+                  ? SliderInteraction.tapAndSlide
+                  : SliderInteraction.slideOnly,
               value: shown.clamp(0.0, max),
               max: max,
               secondaryTrackValue: secondary,
@@ -4906,7 +4909,9 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                       _preview.cancel();
                       // slideOnly still reports a tap at the current value.
                       // Avoid restarting playback when no dragging occurred.
-                      if (value != _timelineDragStart) {
+                      // Slider 回報的值經過一次比例換算, 可能跟起點差一點浮點
+                      // 誤差, 所以用容差比, 不用 !=.
+                      if ((value - _timelineDragStart).abs() > 1e-6) {
                         unawaited(_seekTo(value));
                       }
                       _armIdle();
@@ -5727,6 +5732,17 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                         });
                         unawaited(state.savePref(
                             () => prefs.setPlayerLevelGestures(value)));
+                      }),
+                    ),
+                  if (!Device.tv)
+                    _settingsSwitch(
+                      title: '輕點進度條跳轉',
+                      subtitle: const Text('開啟後點進度條上的位置會直接跳過去。預設關閉，只能拖曳調整。'),
+                      value: prefs.playerTapSeek,
+                      onChanged: (value) => refresh(() {
+                        setState(() {});
+                        unawaited(state
+                            .savePref(() => prefs.setPlayerTapSeek(value)));
                       }),
                     ),
                   _settingsTile(

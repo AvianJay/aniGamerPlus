@@ -50,6 +50,7 @@ void main() {
     // Prefs caches the first SharedPreferences object across tests.
     originalPreferences ??= await SharedPreferences.getInstance();
     await originalPreferences!.remove('agp-player-level-gestures');
+    await originalPreferences!.remove('agp-player-tap-seek');
     uploads.clear();
     saveWait = null;
     config = {
@@ -252,6 +253,8 @@ void main() {
     final label = find.text('看完自動刪除手機影片');
     await tester.scrollUntilVisible(label, 300,
         scrollable: find.byType(Scrollable).first);
+    // scrollUntilVisible 最後捲到位之後還沒排版, 不 pump 就會點到舊座標
+    await tester.pumpAndSettle();
     await tester.tap(label);
     await tester.pumpAndSettle();
     expect(state.prefs.downloadAutoDeleteWatched, isTrue);
@@ -282,6 +285,23 @@ void main() {
     await tester.scrollUntilVisible(setting, 200,
         scrollable: find.byType(Scrollable).first);
     expect(tester.widget<SwitchListTile>(setting).value, isTrue);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('tap seeking on the timeline defaults off and saves enabling',
+      (tester) async {
+    await open(tester, AppPrefsPage(state: state));
+    final setting = find.widgetWithText(SwitchListTile, '輕點進度條跳轉');
+    await tester.scrollUntilVisible(setting, 200,
+        scrollable: find.byType(Scrollable).first);
+    expect(tester.widget<SwitchListTile>(setting).value, isFalse);
+    expect(state.prefs.playerTapSeek, isFalse);
+    await tester.tap(setting);
+    await tester.pumpAndSettle();
+    expect(state.prefs.playerTapSeek, isTrue);
+    final saved = await SharedPreferences.getInstance();
+    await saved.reload();
+    expect(saved.getBool('agp-player-tap-seek'), isTrue);
     await tester.pumpWidget(const SizedBox());
   });
 

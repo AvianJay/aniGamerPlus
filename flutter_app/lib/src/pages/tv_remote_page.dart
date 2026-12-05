@@ -64,6 +64,7 @@ class _TvRemotePageState extends State<TvRemotePage> {
   TvCast? _cast;
   Timer? _ticker;
   double? _dragging;
+  double? _dragFrom;
   final TextEditingController _pin = TextEditingController();
   final TextEditingController _text = TextEditingController();
 
@@ -608,15 +609,25 @@ class _TvRemotePageState extends State<TvRemotePage> {
                     TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant)),
           Slider(
             key: const ValueKey('remote-seek'),
+            // 跟播放頁同一個設定: 預設只能拖, 點一下不會叫電視跳過去
+            allowedInteraction: state.prefs.playerTapSeek
+                ? SliderInteraction.tapAndSlide
+                : SliderInteraction.slideOnly,
             value: position,
             max: max,
+            onChangeStart: duration > 0 ? (value) => _dragFrom = value : null,
             onChanged: duration > 0
                 ? (value) => setState(() => _dragging = value)
                 : null,
             onChangeEnd: duration > 0
                 ? (value) {
                     setState(() => _dragging = null);
-                    remote.seek(value);
+                    // 只能拖的時候輕點一下也會走完一輪, 值沒變就別叫電視重跳
+                    final from = _dragFrom;
+                    _dragFrom = null;
+                    if (from == null || (value - from).abs() > 1e-6) {
+                      remote.seek(value);
+                    }
                   }
                 : null,
           ),

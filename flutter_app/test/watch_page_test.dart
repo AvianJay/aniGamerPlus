@@ -286,6 +286,7 @@ void main() {
     // Prefs caches the first SharedPreferences object across tests.
     originalPreferences ??= await SharedPreferences.getInstance();
     await originalPreferences!.remove('agp-player-level-gestures');
+    await originalPreferences!.remove('agp-player-tap-seek');
     state = await AppState.boot();
     state.offline = true;
     state.downloads.concurrency = 0;
@@ -1280,6 +1281,49 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(player.seeks, hasLength(1));
     expect(player.seeks.single.inMilliseconds / 1000, closeTo(target, .01));
+    player.actual = player.seeks.single;
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('tap seeking stays off until the player settings enable it',
+      (tester) async {
+    await open(tester, size: const Size(844, 390));
+    expect(state.prefs.playerTapSeek, isFalse);
+    final timeline = find.byKey(const ValueKey('player-timeline'));
+    Future<void> tapThreeQuarters() async {
+      if (timeline.evaluate().isEmpty) {
+        await tester.tapAt(const Offset(422, 150));
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      final rect = tester.getRect(timeline);
+      await tester
+          .tapAt(Offset(rect.left + rect.width * .75, rect.center.dy));
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    await tapThreeQuarters();
+    expect(player.seeks, isEmpty);
+
+    await tester.tap(find.byTooltip('設定'));
+    await tester.pump(const Duration(milliseconds: 300));
+    final setting = find.widgetWithText(SwitchListTile, '輕點進度條跳轉');
+    await tester.scrollUntilVisible(setting, 200,
+        scrollable: find.byType(Scrollable).last);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.widget<SwitchListTile>(setting).value, isFalse);
+    await tester.tap(setting);
+    await tester.pump();
+    expect(state.prefs.playerTapSeek, isTrue);
+    expect(tester.widget<SwitchListTile>(setting).value, isTrue);
+    Navigator.of(tester.element(setting)).pop();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    await tapThreeQuarters();
+    final max = tester.widget<Slider>(timeline).max;
+    expect(player.seeks, hasLength(1));
+    expect(player.seeks.single.inMilliseconds / 1000,
+        closeTo(max * .75, max * .1));
     player.actual = player.seeks.single;
     await tester.pump(const Duration(milliseconds: 150));
     await tester.pumpWidget(const SizedBox());
