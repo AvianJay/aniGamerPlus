@@ -193,11 +193,23 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 /* Text shadows alone were not enough: a full-screen danmaku flood runs straight
    through the bar and the icons on the right become unreadable. The scrim fades
-   in with the bar and is tall enough to cover the seek row above it. */
+   in with the bar and is tall enough to cover the seek row above it.
+
+   It used to climb to 95% black over a short run, which read as a solid black
+   slab with a hard top edge sitting on the picture. A taller ramp with eased
+   stops (the "scrim gradient" curve) keeps the icons legible at the bottom while
+   the frame shows through everywhere above the controls. */
 .desktop-player-controls::before {
-  background: linear-gradient(0deg, rgb(4 4 6 / 95%) 0%, rgb(4 4 6 / 88%) 38%, rgb(4 4 6 / 55%) 70%, rgb(4 4 6 / 0%) 100%);
+  background: linear-gradient(0deg,
+    rgb(0 0 0 / 74%) 0%,
+    rgb(0 0 0 / 64%) 14%,
+    rgb(0 0 0 / 50%) 30%,
+    rgb(0 0 0 / 34%) 47%,
+    rgb(0 0 0 / 20%) 64%,
+    rgb(0 0 0 / 9%) 81%,
+    rgb(0 0 0 / 0%) 100%);
   content: "";
-  height: calc(100% + 46px);
+  height: calc(100% + 96px);
   left: 0;
   pointer-events: none;
   position: absolute;
@@ -220,7 +232,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   appearance: none;
   -webkit-appearance: none;
   border: 0;
-  border-radius: 0;
+  border-radius: 999px;
   cursor: pointer;
   height: 4px;
   margin: 0;
@@ -241,6 +253,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   background: #ff0033;
   border: 0;
   border-radius: 50%;
+  box-shadow: 0 0 0 3px rgb(255 0 51 / 22%), 0 1px 4px rgb(0 0 0 / 45%);
   height: 13px;
   opacity: 0;
   transition: opacity .12s, transform .12s;
@@ -298,23 +311,30 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   align-items: center;
   background: transparent;
   border: 0;
+  border-radius: 50%;
   color: #fff;
   cursor: pointer;
   display: flex;
-  height: 36px;
+  height: 38px;
   justify-content: center;
   padding: 6px;
   position: relative;
-  width: 36px;
+  transition: background-color .14s, transform .14s;
+  width: 38px;
 }
 
-.desktop-player-icon-button:hover,
-.desktop-player-icon-button:focus-visible { transform: scale(1.08); }
+.desktop-player-icon-button:hover { background: rgb(255 255 255 / 14%); }
+.desktop-player-icon-button:active { transform: scale(.92); }
 
+/* Keyboard focus on the video surface means Space/Enter act on ▶, so the play
+   button still shows it — but as a round ring around the round hover plate
+   (outlines follow border-radius) instead of the hard white square that used
+   to sit on the bar after a single key press. */
 .desktop-player-icon-button:focus-visible,
 .player-shell:has(.desktop-player-surface:focus-visible) #playToggle {
-  outline: 2px solid rgb(255 255 255 / 88%);
-  outline-offset: -2px;
+  background: rgb(255 255 255 / 14%);
+  outline: 2px solid rgb(255 255 255 / 78%);
+  outline-offset: 0;
 }
 
 .desktop-player-icon-button svg { height: 23px; stroke-width: 2.2; width: 23px; }
@@ -324,12 +344,13 @@ body.player-pseudo-fullscreen { overflow: hidden; }
    survive a bright frame, so it never dims with the icon. */
 .desktop-player-icon-button.active::after {
   background: #ff0033;
-  bottom: 2px;
+  border-radius: 2px;
+  bottom: 3px;
   content: "";
   height: 3px;
-  left: 7px;
+  left: 10px;
   position: absolute;
-  right: 7px;
+  right: 10px;
 }
 
 .desktop-player-volume input {
@@ -361,9 +382,11 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 .desktop-player-chapter-button {
   align-items: center;
-  background: rgb(22 22 25 / 72%);
-  border: 0;
-  border-radius: 5px;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  background: rgb(255 255 255 / 11%);
+  border: 1px solid rgb(255 255 255 / 10%);
+  border-radius: 999px;
   color: #fff;
   cursor: pointer;
   display: flex;
@@ -378,9 +401,11 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 .desktop-player-chapter-button:hover,
 .desktop-player-chapter-button:focus-visible {
-  background: rgb(45 45 50 / 92%);
+  background: rgb(255 255 255 / 20%);
   outline: 0;
 }
+
+.desktop-player-chapter-button:focus-visible { box-shadow: 0 0 0 2px rgb(255 255 255 / 85%); }
 
 .desktop-player-chapter-button span {
   overflow: hidden;
@@ -691,6 +716,10 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 .is-touch-player .desktop-player-controls { padding: 0 10px 9px; }
 
+/* A phone-width player is barely taller than the bar itself; the desktop ramp
+   would shade most of the frame. The touch bar is taller anyway. */
+.is-touch-player .desktop-player-controls::before { height: calc(100% + 44px); }
+
 .player-shell.is-touch-player {
   /* progress (28) + control row (46) + bottom padding (9) */
   --controls-block: 83px;
@@ -788,7 +817,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .is-touch-player .desktop-player-control-row { gap: 4px; min-height: 46px; }
 .is-touch-player .desktop-player-icon-button { height: 44px; padding: 10px; width: 44px; }
 .is-touch-player .desktop-player-icon-button svg { height: 24px; width: 24px; }
-.is-touch-player .desktop-player-icon-button:hover { transform: none; }
+.is-touch-player .desktop-player-icon-button:hover { background: transparent; transform: none; }
 .is-touch-player .desktop-player-icon-button.active::after { left: 11px; right: 11px; }
 .is-touch-player .desktop-player-time { font-size: 13px; margin: 0 0 0 6px; }
 .is-touch-player .desktop-player-volume input { display: none; }

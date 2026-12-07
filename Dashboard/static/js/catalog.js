@@ -39,6 +39,8 @@
         detail: null,
         /* 上次看到的那一集的 sn, 集數格子要用它標出「看到這裡」 */
         resumeSn: '',
+        /* 用片名開 sheet 的時候順便帶來的那一集 videoSn, 用來查作品編號 */
+        videoHint: '',
         expanded: {},
         synopsis: false,
         details: {},
@@ -581,7 +583,87 @@
             AGP.icon('chevronDown', 13) + '</button></div>';
     }
 
+    /* 動畫瘋的作品編號是純數字, 插件來源是「來源:編號」. 其他的都不是編號 —— 舊版
+       首頁「繼續觀看」認不出作品編號的時候, 是拿片名湊出 #anime-<片名> 的 */
+    function isAnimeSn(value) {
+        /* 跟 Server.py 的 _PROVIDER_ID / _PROVIDER_ITEM_ID 同一套規則. 片名也可能
+           長得像「Re:從零開始」, 所以不能光看有沒有冒號 */
+        return /^[0-9]+$/.test(value) || /^[a-z0-9_-]{1,32}:[A-Za-z0-9_-]{1,64}$/.test(value);
+    }
+
+    function sameTitle(a, b) {
+        return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+    }
+
+    /* home.js 的「繼續觀看」要連到作品資訊, 片名 -> 作品編號先在手上這幾區找 */
+    AGP.catalogItemFor = function (title) {
+        if (!String(title || '').trim() || !state.index) { return null; }
+        var pools = [state.index.season || [], state.index.hot || [], state.index.newAdded || []];
+        for (var p = 0; p < pools.length; p++) {
+            for (var i = 0; i < pools[p].length; i++) {
+                if (pools[p][i].animeSn && sameTitle(pools[p][i].title, title)) { return pools[p][i]; }
+            }
+        }
+        return null;
+    };
+
+    /* 看過的那一集 -> 它是哪一部作品. /watch/series.json 認得線上看過的集數,
+       順手把整部的名稱表 (連同作品編號) 存起來, 下一次首頁就直接連對了 */
+    async function animeSnForVideo(videoSn) {
+        if (!videoSn) { return ''; }
+        try {
+            var series = await getJson('./watch/series.json?id=' + encodeURIComponent(videoSn));
+            AGP.rememberNames(AGP.namesFromSeries(series));
+            return series && series.animeSn ? String(series.animeSn) : '';
+        } catch (error) {
+            return '';
+        }
+    }
+
+    /* 片名 -> 片單裡同名的那一部. 書籤、舊連結、或是那一集的集數表已經過期的時候
+       就只剩這條路 */
+    async function animeSnForTitle(title) {
+        if (!String(title || '').trim()) { return ''; }
+        try {
+            var data = await getJson('./catalog/all.json?q=' + encodeURIComponent(title.trim()));
+            var items = data.items || [];
+            var hit = items.filter(function (item) { return sameTitle(item.title, title); })[0] ||
+                (items.length === 1 ? items[0] : null);
+            return hit ? String(hit.animeSn) : '';
+        } catch (error) {
+            return '';
+        }
+    }
+
+    /* #anime- 後面接的是片名: 先問它是哪一部, 再把網址換成真正的作品編號 ——
+       換的是同一筆歷史紀錄, 上一頁還是回到原本的地方 */
+    async function resolveSheet(ref) {
+        var hint = state.videoHint;
+        state.videoHint = '';
+        var animeSn = await animeSnForVideo(hint) || await animeSnForTitle(ref);
+        if (state.sheetSn !== ref) { return; }
+        if (!animeSn) {
+            state.detail = { error: '拿不到這部作品的資訊。' };
+            renderSheet();
+            return;
+        }
+        try {
+            global.history.replaceState(global.history.state, '',
+                global.location.pathname + global.location.search + HASH_PREFIX + animeSn);
+        } catch (error) { /* 網址沒換到只是不好看, sheet 照樣打開 */ }
+        state.sheetSn = animeSn;
+        state.detail = state.details[animeSn] || null;
+        state.resumeSn = resumeSnOf(state.detail);
+        loadDetail(animeSn);
+    }
+
     async function loadDetail(animeSn) {
+        if (!isAnimeSn(animeSn)) {
+            state.detail = null;
+            renderSheet();
+            resolveSheet(animeSn);
+            return;
+        }
         if (state.details[animeSn]) {
             state.detail = state.details[animeSn];
             state.resumeSn = resumeSnOf(state.detail);
@@ -641,13 +723,21 @@
         var host = el('catalogSheet');
         state.sheetSn = '';
         state.detail = null;
+        state.videoHint = '';
         if (host) { host.hidden = true; }
         document.body.classList.remove('agp-sheet-open');
     }
 
+    /* location.hash 讀回來是編碼過的; 片名 (舊連結) 要解回原字才比對得上 */
     function snFromHash() {
         var hash = global.location.hash || '';
-        return hash.indexOf(HASH_PREFIX) === 0 ? hash.slice(HASH_PREFIX.length) : '';
+        if (hash.indexOf(HASH_PREFIX) !== 0) { return ''; }
+        var raw = hash.slice(HASH_PREFIX.length);
+        try {
+            return decodeURIComponent(raw);
+        } catch (error) {
+            return raw;
+        }
     }
 
     /* The hash is the single source of truth for what is open, so Back, the
@@ -784,8 +874,12 @@
             event.preventDefault();
             var sn = card.dataset.animeSn;
             if (sn === state.sheetSn) { return; }
+            /* 首頁「繼續觀看」認不出作品編號的那一格帶著看過的那一集, 拿它去問
+               比拿片名去猜準 */
+            state.videoHint = card.dataset.videoSn || '';
             global.history.pushState({ agpSheet: sn }, '',
-                global.location.pathname + global.location.search + HASH_PREFIX + sn);
+                global.location.pathname + global.location.search + HASH_PREFIX +
+                (isAnimeSn(sn) ? sn : encodeURIComponent(sn)));
             state.pushed = true;
             openSheet(sn);
             return;

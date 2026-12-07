@@ -181,6 +181,69 @@ def test_home_continue_watching_shows_real_progress(page, server):
 
     expect(item.locator('.agp-card-badge')).to_contain_text('剩餘')
     expect(item.locator('.agp-continue-next')).to_contain_text('下一集')
+    # 片庫裡有的那一集直接接著播. renderContinue() 以前讀一個從來沒人設過的
+    # item.last.local, 連下載好的集數都被送去作品資訊 —— 而且連結是片名湊的
+    href = item.locator('.agp-card').get_attribute('href')
+    assert href.startswith('./watch?id=')
+    assert '#anime-' not in href
+
+
+def test_continue_watching_opens_the_right_sheet_without_a_known_anime_sn(page, server):
+    """名稱表只記得片名 (舊版播放頁寫的) 的時候, 點下去還是要打開那一部.
+
+    The rail used to fall back to ``#anime-<片名>``, which /catalog/anime.json
+    rejects, so the sheet only ever said 拿不到這部作品的資訊.
+    """
+    title = CATALOG_ALL[3]['title']
+    watched_sn = str(int(CATALOG_ALL[3]['videoSn']) + 6)
+    page.add_init_script(
+        "localStorage.setItem('agp-watch-names', JSON.stringify({"
+        "'%s': {name: '%s', episode: '7', cover: ''}}));" % (watched_sn, title))
+    page.route('**/watch/time?type=get', lambda route: route.fulfill(
+        json={watched_sn: {'time': 420, 'ended': False, 'duration': 1440,
+                           'timestamp': 1790000000}}))
+
+    page.goto(server.url)
+    page.wait_for_selector('#homeContinue .agp-continue-item')
+    page.locator('#homeContinue .agp-continue-item .agp-card').first.click()
+
+    sheet = page.locator('#catalogSheet')
+    expect(sheet.locator('h3')).to_have_text(title)
+    expect(sheet).not_to_contain_text('拿不到這部作品的資訊')
+    # 網址換成真正的作品編號, 上一頁 / 分享出去的連結才會對
+    assert page.evaluate('location.hash') == '#anime-' + CATALOG_ALL[3]['animeSn']
+    assert page.errors == []
+
+
+def test_continue_watching_links_by_the_remembered_anime_sn(page, server):
+    """播放頁寫進名稱表的作品編號, 首頁直接拿來連, 不必等點下去再查."""
+    title = CATALOG_ALL[3]['title']
+    anime_sn = CATALOG_ALL[3]['animeSn']
+    watched_sn = str(int(CATALOG_ALL[3]['videoSn']) + 6)
+    page.add_init_script(
+        "localStorage.setItem('agp-watch-names', JSON.stringify({"
+        "'%s': {name: '%s', episode: '7', cover: '', animeSn: '%s'}}));"
+        % (watched_sn, title, anime_sn))
+    page.route('**/watch/time?type=get', lambda route: route.fulfill(
+        json={watched_sn: {'time': 420, 'ended': False, 'duration': 1440,
+                           'timestamp': 1790000000}}))
+
+    page.goto(server.url)
+    page.wait_for_selector('#homeContinue .agp-continue-item')
+    card = page.locator('#homeContinue .agp-continue-item .agp-card').first
+    assert card.get_attribute('href') == './#anime-' + anime_sn
+    card.click()
+    expect(page.locator('#catalogSheet h3')).to_have_text(title)
+    assert page.errors == []
+
+
+def test_legacy_title_hash_still_opens_the_sheet(page, server):
+    """舊版首頁發出去的 #anime-<片名> 連結 (書籤、分享) 也要認得."""
+    title = CATALOG_ALL[3]['title']
+    open_home(page, server, '/#anime-' + title)
+    expect(page.locator('#catalogSheet h3')).to_have_text(title)
+    assert page.evaluate('location.hash') == '#anime-' + CATALOG_ALL[3]['animeSn']
+    assert page.errors == []
 
 
 def test_continue_watching_includes_a_title_that_is_not_downloaded(page, server):

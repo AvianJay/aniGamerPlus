@@ -107,6 +107,7 @@
                 video: video || null,
                 sn: String(sn),
                 name: name,
+                animeSn: remote && remote.animeSn ? String(remote.animeSn) : '',
                 episode: video ? video.episode : remote.episode,
                 ended: !!entry.ended,
                 updated: updated,
@@ -249,8 +250,129 @@
         if (!host) { return; }
         var newest = state.videos.length ? state.videos[0].timestamp : 0;
         var label = newest ? AGP.dayLabel(newest) : null;
-        host.querySelector('span').textContent = '片庫收錄 ' + state.animes.length + ' 部作品、' +
-            state.videos.length + ' 集' + (label ? ('，最後更新於 ' + label.title + ' ' + AGP.clockOf(newest)) : '') + '。';
+        /* 數字是重點, 其他字退一階. 錯誤訊息 (noticeOrEmpty) 照舊寫純文字進同一個 span */
+        var parts = [
+            '<strong>' + state.animes.length + '</strong> 部作品',
+            '<strong>' + state.videos.length + '</strong> 集'
+        ];
+        if (label) {
+            parts.push('最後更新 <strong>' + AGP.escapeHtml(label.title + ' ' + AGP.clockOf(newest)) + '</strong>');
+        }
+        host.querySelector('span').innerHTML = parts.join('<i class="agp-notice-sep" aria-hidden="true">·</i>');
+    }
+
+    /* 一格「繼續觀看」要畫的東西. 首頁最上面那一大格跟下面那一排共用 */
+    function continueEntry(item) {
+        var video = item.video;
+        var progress = item.progress;
+        var remaining = (progress.remaining !== null && progress.remaining !== undefined)
+            ? '剩餘 ' + Math.max(1, Math.round(progress.remaining / 60)) + ' 分'
+            : '已看到 ' + AGP.formatClock(progress.seconds);
+        var anime = state.byAnime[animeKey(video)];
+        var next = (anime ? anime.videos : []).filter(function (candidate) {
+            return episodeNumber(candidate) > episodeNumber(video);
+        }).sort(function (a, b) { return episodeNumber(a) - episodeNumber(b); })[0];
+
+        /* 片庫沒有的那一集直接連去播放頁只會拿到「找不到」—— 播放頁要的是
+           一個伺服器上真的有的檔. 這種情況連到作品資訊, 那裡才有邊看邊下載.
+
+           作品資訊認的是作品編號. 以前這裡在片單首頁那幾區找不到同名作品時
+           就拿片名頂替, 伺服器不認, 點下去只剩「拿不到這部作品的資訊」.
+           現在名稱表記著編號; 真的沒有, catalog.js 會拿看過的那一集去問.
+
+           lastWatchedByAnime() 交出的是 video (片庫裡那一筆) 不是 local 旗標 ——
+           以前讀 item.last.local 永遠是 undefined, 連片庫裡有的那一集都被當成
+           沒下載, 送去開作品資訊而不是直接接著播 */
+        var local = !!item.last.video;
+        var animeRef = local ? '' : animeRefOf(item.last);
+        var linkAttrs = local
+            ? 'href="' + AGP.escapeHtml(watchUrl(video)) + '"'
+            : 'href="./#anime-' + AGP.escapeHtml(encodeURIComponent(animeRef)) + '" data-anime-sn="' +
+                AGP.escapeHtml(animeRef) + '" data-video-sn="' + AGP.escapeHtml(item.last.sn) + '"';
+
+        return {
+            item: item,
+            video: video,
+            progress: progress,
+            remaining: remaining,
+            next: next,
+            local: local,
+            linkAttrs: linkAttrs
+        };
+    }
+
+    function continueArt(entry) {
+        var progress = entry.progress;
+        return '<span class="agp-card-art">' +
+            plate(entry.video, animeKey(entry.video)) +
+            '<span class="agp-card-ep">' + AGP.escapeHtml(episodeLabel(entry.video)) + '</span>' +
+            '<span class="agp-card-badge">' + AGP.escapeHtml(entry.remaining) + '</span>' +
+            ((progress.ratio !== null && progress.ratio !== undefined)
+                ? '<span class="agp-card-progress"><i style="width:' +
+                    (progress.ratio * 100).toFixed(1) + '%"></i></span>'
+                : '') +
+            '</span>';
+    }
+
+    function continueNext(entry) {
+        return entry.next
+            ? '<a class="agp-continue-next" href="' + AGP.escapeHtml(watchUrl(entry.next)) + '">下一集 ' +
+                AGP.icon('play', 12) + '</a>'
+            : '';
+    }
+
+    /* 下面那一排的小卡 */
+    function continueCardHtml(entry) {
+        var card = entry.local
+            ? episodeCard(entry.video, { progress: entry.progress, badge: entry.remaining })
+            : '<a class="agp-card" ' + entry.linkAttrs + '>' + continueArt(entry) +
+                '<span class="agp-card-title">' + AGP.escapeHtml(animeKey(entry.video)) + '</span>' +
+                '<span class="agp-card-meta"><span>線上看 · 還沒下載</span></span>' +
+                '</a>';
+        return '<div class="agp-continue-item">' + card + continueNext(entry) + '</div>';
+    }
+
+    /* 最近看的那一部放大成一整格: 只有一兩部在看的時候, 一張 230px 的小卡孤零零
+       貼在左上角, 右邊整片空著. 打開首頁最想做的事就是接著看, 那就讓它最大 */
+    function continueHeroHtml(entry) {
+        var video = entry.video;
+        var progress = entry.progress;
+        var name = animeKey(video);
+        var updated = entry.item.last.updated;
+        var when = updated ? AGP.dayLabel(updated).title + ' ' + AGP.clockOf(updated) : '';
+        var meta = [episodeLabel(video)];
+        if (entry.local) {
+            if (video.resolution) { meta.push(video.resolution + 'P'); }
+            if (video.danmu) { meta.push('有彈幕'); }
+        } else {
+            meta.push('線上看 · 還沒下載');
+        }
+        var bar = (progress.ratio !== null && progress.ratio !== undefined)
+            ? '<div class="agp-resume-progress">' +
+                '<span class="agp-resume-bar"><i style="width:' + (progress.ratio * 100).toFixed(1) + '%"></i></span>' +
+                '<small>' + AGP.escapeHtml(AGP.formatClock(progress.seconds) + ' / ' +
+                    AGP.formatClock(progress.duration)) + '</small></div>'
+            : '';
+        /* 絕對網址: 自訂屬性裡的相對 url() 要以哪一份文件為準, 各家瀏覽器說法不一 */
+        var artUrl = new URL('./thumbnail.webp?id=' + encodeURIComponent(video.sn), global.location.href).href;
+        var art = 'url(&quot;' + AGP.escapeHtml(artUrl) + '&quot;)';
+
+        return '<div class="agp-continue-item agp-resume" style="--resume-art:' + art +
+            ';--resume-plate:' + AGP.escapeHtml(AGP.artFor(name)) + '">' +
+            '<a class="agp-card agp-resume-art" ' + entry.linkAttrs + '>' + continueArt(entry) + '</a>' +
+            '<div class="agp-resume-body">' +
+            '<span class="agp-resume-kicker">' + AGP.icon('history', 14) + '上次看到' +
+                (when ? ' · ' + AGP.escapeHtml(when) : '') + '</span>' +
+            '<a class="agp-card-title agp-resume-title" ' + entry.linkAttrs + '>' + AGP.escapeHtml(name) + '</a>' +
+            '<span class="agp-card-meta">' + meta.map(function (text) {
+                return '<span>' + AGP.escapeHtml(text) + '</span>';
+            }).join('') + '</span>' +
+            bar +
+            '<div class="agp-resume-actions">' +
+            '<a class="agp-btn agp-resume-play" ' + entry.linkAttrs + '>' + AGP.icon('play', 16) +
+                (entry.local ? '繼續播放' : '接著看') + '</a>' +
+            continueNext(entry) +
+            '</div></div></div>';
     }
 
     function renderContinue() {
@@ -288,42 +410,12 @@
             return;
         }
 
-        var cards = items.map(function (item) {
-            var video = item.video;
-            var progress = item.progress;
-            var remaining = (progress.remaining !== null && progress.remaining !== undefined)
-                ? '剩餘 ' + Math.max(1, Math.round(progress.remaining / 60)) + ' 分'
-                : '已看到 ' + AGP.formatClock(progress.seconds);
-            var anime = state.byAnime[animeKey(video)];
-            var next = (anime ? anime.videos : []).filter(function (candidate) {
-                return episodeNumber(candidate) > episodeNumber(video);
-            }).sort(function (a, b) { return episodeNumber(a) - episodeNumber(b); })[0];
+        var entries = items.map(continueEntry);
+        var rest = entries.slice(1).map(continueCardHtml).join('');
 
-            /* 片庫沒有的那一集直接連去播放頁只會拿到「找不到」—— 播放頁要的是
-               一個伺服器上真的有的檔. 這種情況連到作品資訊, 那裡才有邊看邊下載 */
-            var card = item.last.local
-                ? episodeCard(video, { progress: progress, badge: remaining })
-                : '<a class="agp-card" href="' +
-                    AGP.escapeHtml(animeHref(video.anime_name)) + '">' +
-                    '<span class="agp-card-art">' +
-                    plate(video, animeKey(video)) +
-                    '<span class="agp-card-ep">' + AGP.escapeHtml(episodeLabel(video)) + '</span>' +
-                    '<span class="agp-card-badge">' + AGP.escapeHtml(remaining) + '</span>' +
-                    ((progress.ratio !== null && progress.ratio !== undefined)
-                        ? '<span class="agp-card-progress"><i style="width:' +
-                            (progress.ratio * 100).toFixed(1) + '%"></i></span>'
-                        : '') +
-                    '</span>' +
-                    '<span class="agp-card-title">' + AGP.escapeHtml(animeKey(video)) + '</span>' +
-                    '<span class="agp-card-meta"><span>線上看 · 還沒下載</span></span>' +
-                    '</a>';
-
-            return '<div class="agp-continue-item">' + card +
-                (next ? '<a class="agp-continue-next" href="' + AGP.escapeHtml(watchUrl(next)) + '">下一集 ' +
-                    AGP.icon('play', 12) + '</a>' : '') + '</div>';
-        }).join('');
-
-        host.innerHTML = sectionHtml('continue', '繼續觀看', railHtml(cards, 'railContinue'),
+        host.innerHTML = sectionHtml('continue', '繼續觀看',
+            continueHeroHtml(entries[0]) +
+            (rest ? '<h3 class="agp-subhead">其他在看的作品</h3>' + railHtml(rest, 'railContinue') : ''),
             './?tab=all', '所有動畫');
         host.querySelectorAll('.agp-rail-wrap').forEach(AGP.wireRail);
     }
@@ -340,25 +432,14 @@
         };
     }
 
-    /* 作品資訊的網址吃 animeSn, 而名稱表裡只有 videoSn —— 片單裡找得到就用它的 */
-    function animeHref(name) {
-        var item = catalogItemFor(name);
-        return './#anime-' + encodeURIComponent(item ? item.animeSn : name);
-    }
-
-    function catalogItemFor(name) {
-        var key = String(name || '').trim().toLowerCase();
-        if (!key) { return null; }
-        var index = state.index || {};
-        var pools = [index.season || [], index.hot || [], index.newAdded || []];
-        for (var p = 0; p < pools.length; p++) {
-            for (var i = 0; i < pools[p].length; i++) {
-                if (String(pools[p][i].title || '').trim().toLowerCase() === key) {
-                    return pools[p][i];
-                }
-            }
-        }
-        return null;
+    /* 作品資訊的網址吃 animeSn. 名稱表記得就用它的, 再來是片單首頁那幾區裡
+       同名的那一部; 都沒有才交出片名, 讓 catalog.js 開 sheet 的時候去查 */
+    function animeRefOf(last) {
+        if (last.animeSn) { return last.animeSn; }
+        /* 片單首頁那幾區在 catalog.js 手上 —— 這裡的 state 從來沒有那一份,
+           以前讀的 state.index 永遠是空的 */
+        var item = AGP.catalogItemFor ? AGP.catalogItemFor(last.name) : null;
+        return item ? String(item.animeSn) : String(last.name || '');
     }
 
     function renderTimetable() {
@@ -526,7 +607,8 @@
                 state.remote[String(episode.videoSn)] = {
                     name: detail.title,
                     episode: episode.episode,
-                    cover: detail.cover || episode.cover || ''
+                    cover: detail.cover || episode.cover || '',
+                    animeSn: detail.animeSn ? String(detail.animeSn) : ''
                 };
             });
         });

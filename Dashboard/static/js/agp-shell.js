@@ -224,6 +224,15 @@
 
     /* --- rails ------------------------------------------------------------- */
 
+    /* The rail hides its native scrollbar (on Windows it is a full-width grey
+       bar with arrow buttons under every row), so the wrap says which way there
+       is more to see: the edge fades and the arrow buttons key off these. */
+    function syncRailEdges(wrap, rail) {
+        var max = rail.scrollWidth - rail.clientWidth;
+        wrap.classList.toggle('can-prev', rail.scrollLeft > 2);
+        wrap.classList.toggle('can-next', max - rail.scrollLeft > 2);
+    }
+
     function wireRail(wrap) {
         var rail = wrap.querySelector('.agp-rail');
         if (!rail) { return; }
@@ -233,6 +242,14 @@
                 rail.scrollBy({ left: button.dataset.dir === 'prev' ? -step : step, behavior: 'smooth' });
             });
         });
+        var sync = function () { syncRailEdges(wrap, rail); };
+        rail.addEventListener('scroll', sync, { passive: true });
+        if (global.ResizeObserver) {
+            new global.ResizeObserver(sync).observe(rail);
+        } else {
+            global.addEventListener('resize', sync);
+        }
+        sync();
     }
 
     /* --- section chrome ---------------------------------------------------- */
@@ -305,7 +322,11 @@
         return entry && entry.name ? entry : null;
     }
 
-    /* 整批寫入: 一部作品的集數表一次幾百筆, 逐筆 JSON.parse 太浪費 */
+    /* 整批寫入: 一部作品的集數表一次幾百筆, 逐筆 JSON.parse 太浪費.
+
+       animeSn 也記著: 首頁的「繼續觀看」要打開的是作品資訊, 那張 sheet 認的是
+       作品編號, 不是片名. 沒記的時候只能拿片名去湊, 伺服器當然不認 ——
+       「拿不到這部作品的資訊」就是這樣來的 */
     function rememberNames(entries) {
         var map = nameMap();
         var changed = false;
@@ -313,14 +334,18 @@
             var entry = entries[sn];
             if (!sn || !entry || !entry.name) { return; }
             var mine = map[sn];
-            if (mine && mine.name === entry.name && mine.episode === entry.episode &&
-                mine.cover === entry.cover) {
+            /* 這一次沒帶作品編號 (例如舊版播放頁寫的), 就別把之前認得的洗掉 */
+            var animeSn = String(entry.animeSn || (mine && mine.animeSn) || '');
+            var episode = entry.episode === undefined || entry.episode === null ? '' : String(entry.episode);
+            if (mine && mine.name === entry.name && mine.episode === episode &&
+                mine.cover === (entry.cover || '') && (mine.animeSn || '') === animeSn) {
                 return;
             }
             map[sn] = {
                 name: String(entry.name),
-                episode: entry.episode === undefined ? '' : String(entry.episode),
-                cover: entry.cover || ''
+                episode: episode,
+                cover: entry.cover || '',
+                animeSn: animeSn
             };
             changed = true;
         });
@@ -337,7 +362,8 @@
                 entries[String(episode.videoSn)] = {
                     name: detail.title,
                     episode: episode.episode,
-                    cover: detail.cover || episode.cover || ''
+                    cover: detail.cover || episode.cover || '',
+                    animeSn: detail.animeSn ? String(detail.animeSn) : ''
                 };
             });
         });

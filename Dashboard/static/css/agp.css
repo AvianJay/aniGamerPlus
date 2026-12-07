@@ -354,6 +354,43 @@ body.agp-body img { max-width: 100%; }
 /* toast 原本就貼在畫面下緣, 現在那裡站著一整排頁籤 */
 .agp-body.has-tabbar .agp-toast { bottom: calc(78px + var(--agp-safe-b)); }
 
+/* 桌機上一整條橫跨兩千像素的頁籤列像是把手機版直接拉寬; 五個按鈕散在
+   兩端, 滑鼠要跑過大半個螢幕. 寬螢幕改成置中浮起來的一顆膠囊, 圖示跟字
+   排成一列, 目前那一頁墊一塊底色 */
+@media (min-width: 900px) and (hover: hover) {
+  .agp-tabbar {
+    border: 1px solid var(--agp-line-strong);
+    border-radius: 999px;
+    bottom: calc(14px + var(--agp-safe-b));
+    box-shadow: 0 14px 40px rgb(0 0 0 / 55%);
+    background: rgb(22 24 29 / 82%);
+    gap: 2px;
+    left: 50%;
+    padding: 5px;
+    right: auto;
+    transform: translateX(-50%);
+    width: auto;
+  }
+
+  .agp-tabbar-btn {
+    border-radius: 999px;
+    flex: none;
+    flex-direction: row;
+    font-size: 13px;
+    gap: 7px;
+    padding: 9px 16px;
+    transition: background-color .15s ease, color .15s ease;
+  }
+
+  .agp-tabbar-btn svg { height: 18px; width: 18px; }
+  .agp-tabbar-btn:hover { background: rgb(255 255 255 / 7%); }
+  .agp-tabbar-btn.is-on,
+  .agp-tabbar-btn.is-on:hover { background: var(--agp-accent-soft); color: #ff5c7a; }
+
+  .agp-body.has-tabbar { padding-bottom: calc(84px + var(--agp-safe-b)); }
+  .agp-body.has-tabbar .agp-toast { bottom: calc(80px + var(--agp-safe-b)); }
+}
+
 /* --- Notice strip -------------------------------------------------------- */
 .agp-notice {
   align-items: center;
@@ -445,45 +482,87 @@ body.agp-body img { max-width: 100%; }
 /* --- Horizontal rail ----------------------------------------------------- */
 .agp-rail-wrap { position: relative; }
 
+/* No visible scrollbar: Chromium honours scrollbar-width over the ::-webkit
+   rules, and on Windows "thin" still draws a full-width grey bar with arrow
+   buttons under every row. Edge fades and the arrow buttons say there is more;
+   touch and trackpads scroll it directly.
+
+   The padding gives the hover lift and its shadow room inside the scroller
+   (overflow-x: auto clips the y axis too); the negative margin hands that room
+   back to the layout. */
 .agp-rail {
   -webkit-overflow-scrolling: touch;
   display: grid;
   gap: 14px;
   grid-auto-columns: minmax(190px, 232px);
   grid-auto-flow: column;
+  margin: -6px 0 -10px;
   overflow-x: auto;
-  padding-bottom: 6px;
+  overscroll-behavior-x: contain;
+  padding: 6px 0 10px;
   scroll-snap-type: x proximity;
-  scrollbar-width: thin;
+  scrollbar-width: none;
 }
 
-.agp-rail::-webkit-scrollbar { height: 6px; }
-.agp-rail::-webkit-scrollbar-thumb {
-  background: rgb(255 255 255 / 14%);
-  border-radius: 999px;
-}
+.agp-rail::-webkit-scrollbar { display: none; }
 .agp-rail > * { scroll-snap-align: start; }
+
+.agp-rail-wrap::before,
+.agp-rail-wrap::after {
+  bottom: 0;
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  transition: opacity .2s ease;
+  width: 56px;
+  z-index: 2;
+}
+
+.agp-rail-wrap::before {
+  background: linear-gradient(90deg, var(--agp-bg) 0%, rgb(11 12 14 / 0%) 100%);
+  left: 0;
+}
+
+.agp-rail-wrap::after {
+  background: linear-gradient(270deg, var(--agp-bg) 0%, rgb(11 12 14 / 0%) 100%);
+  right: 0;
+}
+
+.agp-rail-wrap.can-prev::before,
+.agp-rail-wrap.can-next::after { opacity: 1; }
 
 .agp-rail-nav {
   align-items: center;
-  background: rgb(15 16 19 / 88%);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  background: rgb(24 26 31 / 86%);
   border: 1px solid var(--agp-line-strong);
   border-radius: 50%;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 45%);
   color: var(--agp-fg);
   cursor: pointer;
   display: none;
-  height: 36px;
+  height: 40px;
   justify-content: center;
   position: absolute;
-  top: 32%;
-  width: 36px;
+  top: calc(32% - 4px);
+  transition: background-color .15s, transform .15s;
+  width: 40px;
   z-index: 3;
 }
 
-.agp-rail-wrap:hover .agp-rail-nav { display: flex; }
-.agp-rail-nav[data-dir="prev"] { left: -14px; }
-.agp-rail-nav[data-dir="next"] { right: -14px; }
-.agp-rail-nav:hover { background: rgb(35 37 42 / 96%); }
+/* Only where there is somewhere to go, and only for a real pointer: on touch a
+   :hover sticks after the first tap and parks both arrows over the cards. */
+@media (hover: hover) {
+  .agp-rail-wrap.can-prev:hover .agp-rail-nav[data-dir="prev"],
+  .agp-rail-wrap.can-next:hover .agp-rail-nav[data-dir="next"] { display: flex; }
+}
+
+.agp-rail-nav[data-dir="prev"] { left: -12px; }
+.agp-rail-nav[data-dir="next"] { right: -12px; }
+.agp-rail-nav:hover { background: rgb(44 47 54 / 96%); transform: scale(1.06); }
 
 /* --- Episode card (16:9) ------------------------------------------------- */
 .agp-card { display: block; min-width: 0; }
