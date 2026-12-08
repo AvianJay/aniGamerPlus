@@ -46,8 +46,16 @@
 .player-shell.aspect-fill video { object-fit: fill; }
 
 .player-shell.is-custom-player {
-  /* progress (18) + control row (38) + bottom padding (11) */
-  --controls-block: 67px;
+  /* progress (18) + gap (8) + glass control row (46) + bottom padding (14) */
+  --controls-block: 86px;
+  /* Frosted glass for everything that floats on the picture. It blurs whatever
+     frame is behind it instead of painting black over it, so the controls stay
+     readable on a bright sky or a danmaku flood without a dark band across the
+     bottom of the video. */
+  --glass-bg: rgb(24 24 28 / 36%);
+  --glass-bg-strong: rgb(24 24 28 / 62%);
+  --glass-line: rgb(255 255 255 / 16%);
+  --glass-shadow: 0 8px 26px rgb(0 0 0 / 22%);
   container-type: inline-size;
   outline: 0;
 }
@@ -109,8 +117,12 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 .desktop-player-loader {
   align-items: center;
-  background: rgb(10 10 12 / 76%);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+  background: var(--glass-bg, rgb(10 10 12 / 76%));
+  border: 1px solid var(--glass-line, transparent);
   border-radius: 50%;
+  box-shadow: var(--glass-shadow, none);
   display: flex;
   height: 68px;
   justify-content: center;
@@ -150,7 +162,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 .desktop-player-caption[hidden] { display: none; }
 .player-shell.controls-visible .desktop-player-caption {
-  bottom: calc(var(--controls-block, 67px) + 20px);
+  bottom: calc(var(--controls-block, 86px) + 20px);
 }
 
 .desktop-player-caption span {
@@ -165,7 +177,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   bottom: 0;
   left: 0;
   opacity: 0;
-  padding: 0 16px 11px;
+  padding: 0 16px 14px;
   pointer-events: none;
   position: absolute;
   right: 0;
@@ -191,42 +203,25 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   transform: translateY(0);
 }
 
-/* Text shadows alone were not enough: a full-screen danmaku flood runs straight
-   through the bar and the icons on the right become unreadable. The scrim fades
-   in with the bar and is tall enough to cover the seek row above it.
+/* No scrim. There used to be a black gradient behind the whole bar, and however
+   it was tuned it read as a dark band laid over the bottom of every frame. The
+   buttons now sit in frosted capsules (below) that carry their own contrast, and
+   the seek track gets a drop shadow, so the picture is never darkened. */
 
-   It used to climb to 95% black over a short run, which read as a solid black
-   slab with a hard top edge sitting on the picture. A taller ramp with eased
-   stops (the "scrim gradient" curve) keeps the icons legible at the bottom while
-   the frame shows through everywhere above the controls. */
-.desktop-player-controls::before {
-  background: linear-gradient(0deg,
-    rgb(0 0 0 / 74%) 0%,
-    rgb(0 0 0 / 64%) 14%,
-    rgb(0 0 0 / 50%) 30%,
-    rgb(0 0 0 / 34%) 47%,
-    rgb(0 0 0 / 20%) 64%,
-    rgb(0 0 0 / 9%) 81%,
-    rgb(0 0 0 / 0%) 100%);
-  content: "";
-  height: calc(100% + 96px);
-  left: 0;
-  pointer-events: none;
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  z-index: -1;
-}
-
-.desktop-player-controls svg { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 72%)); }
+.desktop-player-controls svg { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 50%)); }
 
 .desktop-player-progress {
   align-items: center;
   display: flex;
   height: 18px;
+  margin-bottom: 8px;
+  padding: 0 6px;
   position: relative;
-  width: 100%;
 }
+
+/* drop-shadow follows what is painted, so it outlines the thin track (and the
+   touch player's content-box track) rather than the input's whole box. */
+.desktop-player-progress input { filter: drop-shadow(0 1px 2px rgb(0 0 0 / 55%)); }
 
 .desktop-player-progress input {
   appearance: none;
@@ -276,13 +271,16 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .desktop-player-progress input:focus-visible::-moz-range-thumb { opacity: 1; }
 
 .desktop-player-progress output {
-  background: rgb(20 20 23 / 96%);
-  border-radius: 4px;
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  backdrop-filter: blur(16px) saturate(1.5);
+  background: var(--glass-bg-strong, rgb(20 20 23 / 90%));
+  border: 1px solid var(--glass-line, transparent);
+  border-radius: 999px;
   bottom: 21px;
   color: #fff;
   font-size: 11px;
   font-weight: 700;
-  padding: 5px 7px;
+  padding: 5px 10px;
   pointer-events: none;
   position: absolute;
   transform: translateX(-50%);
@@ -301,10 +299,24 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .desktop-player-control-row {
   gap: 12px;
   justify-content: space-between;
-  min-height: 38px;
+  min-height: 46px;
 }
 
-.desktop-player-control-group { gap: 3px; min-width: 0; overflow: hidden; }
+/* Each group is one frosted capsule: playback + time + episode on the left,
+   the toggles on the right. */
+.desktop-player-control-group {
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-line);
+  border-radius: 999px;
+  box-shadow: var(--glass-shadow);
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 3px;
+}
+
 .desktop-player-control-actions { flex: none; }
 
 .desktop-player-icon-button {
@@ -323,7 +335,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   width: 38px;
 }
 
-.desktop-player-icon-button:hover { background: rgb(255 255 255 / 14%); }
+.desktop-player-icon-button:hover { background: rgb(255 255 255 / 16%); }
 .desktop-player-icon-button:active { transform: scale(.92); }
 
 /* Keyboard focus on the video surface means Space/Enter act on ▶, so the play
@@ -332,12 +344,16 @@ body.player-pseudo-fullscreen { overflow: hidden; }
    to sit on the bar after a single key press. */
 .desktop-player-icon-button:focus-visible,
 .player-shell:has(.desktop-player-surface:focus-visible) #playToggle {
-  background: rgb(255 255 255 / 14%);
-  outline: 2px solid rgb(255 255 255 / 78%);
+  background: rgb(255 255 255 / 16%);
+  outline: 2px solid rgb(255 255 255 / 85%);
   outline-offset: 0;
 }
 
 .desktop-player-icon-button svg { height: 23px; stroke-width: 2.2; width: 23px; }
+
+/* ▶ stays a plain glyph like its neighbours, one size up so it still reads as
+   the main control. */
+#playToggle svg { height: 26px; width: 26px; }
 .desktop-player-icon-button[hidden] { display: none; }
 
 /* The red rule under an icon is the only "on" state the bar shows — it has to
@@ -372,8 +388,8 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   gap: 4px;
-  margin: 0 8px 0 4px;
-  text-shadow: 0 1px 2px rgb(0 0 0 / 80%);
+  margin: 0 10px 0 6px;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 55%);
 }
 
 .desktop-player-time b,
@@ -382,10 +398,8 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 .desktop-player-chapter-button {
   align-items: center;
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
-  background: rgb(255 255 255 / 11%);
-  border: 1px solid rgb(255 255 255 / 10%);
+  background: rgb(255 255 255 / 12%);
+  border: 0;
   border-radius: 999px;
   color: #fff;
   cursor: pointer;
@@ -393,15 +407,17 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   font-size: 12px;
   font-weight: 700;
   gap: 3px;
-  height: 32px;
+  height: 34px;
+  margin-right: 2px;
   max-width: min(340px, 31vw);
   min-width: 0;
-  padding: 0 7px 0 10px;
+  padding: 0 8px 0 12px;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 45%);
 }
 
 .desktop-player-chapter-button:hover,
 .desktop-player-chapter-button:focus-visible {
-  background: rgb(255 255 255 / 20%);
+  background: rgb(255 255 255 / 22%);
   outline: 0;
 }
 
@@ -458,8 +474,12 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 /* --- HUD ------------------------------------------------------------------ */
 .player-hud {
   animation: player-hud-fade .85s ease forwards;
-  background: rgb(10 10 12 / 78%);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+  background: var(--glass-bg-strong, rgb(10 10 12 / 78%));
+  border: 1px solid var(--glass-line, transparent);
   border-radius: 999px;
+  box-shadow: var(--glass-shadow, none);
   color: #fff;
   font-size: clamp(13px, 1.7cqw, 21px);
   font-weight: 700;
@@ -484,10 +504,12 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 
 /* --- Menus ---------------------------------------------------------------- */
 .desktop-player-menu {
-  background: rgb(26 26 29 / 96%);
-  border: 1px solid rgb(255 255 255 / 12%);
-  border-radius: 6px;
-  bottom: 61px;
+  -webkit-backdrop-filter: blur(28px) saturate(1.5);
+  backdrop-filter: blur(28px) saturate(1.5);
+  background: rgb(26 26 31 / 80%);
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 14px;
+  bottom: 70px;
   box-shadow: 0 14px 38px rgb(0 0 0 / 42%);
   display: flex;
   flex-direction: column;
@@ -622,8 +644,10 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 /* 邊看邊下載的進度牌. 擺在左上角, 跟右下角的「下一集」錯開; 控制列出現時一起
    往上讓, 免得壓在標題或手勢區上面 */
 .player-downloading {
-  background: rgb(8 8 10 / 82%);
-  border: 1px solid rgb(255 255 255 / 14%);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+  background: var(--glass-bg-strong, rgb(8 8 10 / 82%));
+  border: 1px solid var(--glass-line, rgb(255 255 255 / 14%));
   border-radius: 999px;
   color: rgb(255 255 255 / 88%);
   font-size: 12px;
@@ -640,10 +664,13 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .player-downloading[hidden] { display: none; }
 
 .player-next {
-  background: rgb(8 8 10 / 88%);
-  border: 1px solid rgb(255 255 255 / 14%);
-  border-radius: 10px;
-  bottom: calc(var(--controls-block, 67px) + 14px);
+  -webkit-backdrop-filter: blur(24px) saturate(1.5);
+  backdrop-filter: blur(24px) saturate(1.5);
+  background: rgb(24 24 28 / 72%);
+  border: 1px solid var(--glass-line, rgb(255 255 255 / 14%));
+  border-radius: 14px;
+  box-shadow: var(--glass-shadow, none);
+  bottom: calc(var(--controls-block, 86px) + 14px);
   padding: 13px 15px;
   pointer-events: auto;
   position: absolute;
@@ -665,7 +692,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .player-next-actions { display: flex; gap: 8px; }
 .player-next button {
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   cursor: pointer;
   font-size: 12px;
   font-weight: 700;
@@ -676,9 +703,11 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .player-next .is-ghost { background: rgb(255 255 255 / 12%); color: #fff; }
 
 .player-skip-intro {
-  background: rgb(16 16 20 / 80%);
-  border: 1px solid rgb(255 255 255 / 70%);
-  border-radius: 4px;
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+  background: var(--glass-bg-strong, rgb(16 16 20 / 80%));
+  border: 1px solid rgb(255 255 255 / 55%);
+  border-radius: 999px;
   bottom: clamp(152px, 24%, 250px);
   color: #fff;
   cursor: pointer;
@@ -715,14 +744,15 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .player-shell.is-touch-player:not(.controls-visible) { cursor: auto; }
 
 .is-touch-player .desktop-player-controls { padding: 0 10px 9px; }
-
-/* A phone-width player is barely taller than the bar itself; the desktop ramp
-   would shade most of the frame. The touch bar is taller anyway. */
-.is-touch-player .desktop-player-controls::before { height: calc(100% + 44px); }
+/* The 28px touch track already carries 11px of air above and below the line. */
+.is-touch-player .desktop-player-progress { margin-bottom: 0; }
+.is-touch-player .desktop-player-control-group { padding: 2px; }
 
 .player-shell.is-touch-player {
-  /* progress (28) + control row (46) + bottom padding (9) */
-  --controls-block: 83px;
+  /* progress (28) + glass control row (48) + bottom padding (9). Every pixel
+     counts here: on a 320px phone the player is 180px tall and the centre
+     play disc has to clear the bar. */
+  --controls-block: 85px;
 }
 
 /* env() is viewport-global, so an in-flow player would pay the home indicator
@@ -730,7 +760,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
    reaches the display edge, and there --controls-block has to grow with the
    padding or the next-episode card and the caption land inside the bar. */
 .player-shell.is-touch-player.is-fullscreen {
-  --controls-block: calc(83px + env(safe-area-inset-bottom, 0px));
+  --controls-block: calc(85px + env(safe-area-inset-bottom, 0px));
 }
 
 .player-shell.is-touch-player.is-fullscreen .desktop-player-controls {
@@ -762,12 +792,12 @@ body.player-pseudo-fullscreen { overflow: hidden; }
    clear, but only while the chrome is actually up. */
 @container (max-width: 560px) {
   .player-shell.controls-visible .touch-player-center {
-    top: calc(50% - var(--controls-block, 83px) / 2);
+    top: calc(50% - var(--controls-block, 85px) / 2);
   }
 }
 @container (min-width: 361px) and (max-width: 560px) {
   .player-shell.controls-visible:has(.player-skip-intro:not([hidden])) .touch-player-center {
-    top: calc(50% - var(--controls-block, 83px) / 2 + 12px);
+    top: calc(50% - var(--controls-block, 85px) / 2 + 12px);
   }
 }
 
@@ -775,9 +805,11 @@ body.player-pseudo-fullscreen { overflow: hidden; }
   align-items: center;
   /* Dark translucent discs vanished into a dark scene: these need their own
      edge and shadow to read against any frame. */
-  background: rgb(8 8 10 / 72%);
-  border: 1px solid rgb(255 255 255 / 16%);
-  box-shadow: 0 2px 16px rgb(0 0 0 / 45%);
+  -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  backdrop-filter: blur(18px) saturate(1.6);
+  background: var(--glass-bg-strong, rgb(8 8 10 / 72%));
+  border: 1px solid var(--glass-line, rgb(255 255 255 / 16%));
+  box-shadow: var(--glass-shadow, 0 2px 16px rgb(0 0 0 / 45%));
   border-radius: 50%;
   color: #fff;
   display: flex;
@@ -814,7 +846,7 @@ body.player-pseudo-fullscreen { overflow: hidden; }
 .is-touch-player .desktop-player-progress input::-webkit-slider-thumb { height: 16px; opacity: 1; width: 16px; }
 .is-touch-player .desktop-player-progress input::-moz-range-thumb { height: 16px; opacity: 1; width: 16px; }
 .is-touch-player .desktop-player-progress output { bottom: 29px; font-size: 12px; padding: 6px 9px; }
-.is-touch-player .desktop-player-control-row { gap: 4px; min-height: 46px; }
+.is-touch-player .desktop-player-control-row { gap: 6px; min-height: 48px; }
 .is-touch-player .desktop-player-icon-button { height: 44px; padding: 10px; width: 44px; }
 .is-touch-player .desktop-player-icon-button svg { height: 24px; width: 24px; }
 .is-touch-player .desktop-player-icon-button:hover { background: transparent; transform: none; }

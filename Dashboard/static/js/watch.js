@@ -76,7 +76,6 @@ var SHORTCUTS = [
     { keys: ['F'], label: '全螢幕' },
     { keys: ['D'], label: '彈幕開關' },
     { keys: ['I'], label: '子母畫面' },
-    { keys: ['B'], label: '畫面亮度循環' },
     { keys: ['<', '>'], label: '播放速度' },
     { keys: ['Home', 'End'], label: '跳到開頭 / 結尾' },
     { keys: ['?'], label: '這份清單' }
@@ -709,6 +708,14 @@ function AgpPlayer(shell, options) {
     /* Native reports what the screen is actually at, so the first drag starts
        from what the viewer is looking at rather than from a number the browser
        build had to remember for itself. */
+    /* The B shortcut that cycled brightness is gone: one stray key press dimmed
+       the picture with no visible cause, and the dim was remembered. Anything
+       it left behind is cleared once, so those viewers get their picture back;
+       the 畫面亮度 setting still saves as before afterwards. */
+    if (!NATIVE && readStore('agp-brightness-reset', '') !== '1') {
+        writeStore('agp-brightness', '1');
+        writeStore('agp-brightness-reset', '1');
+    }
     this.brightness = NATIVE
         ? NATIVE.brightness
         : Math.min(1, Math.max(MIN_BRIGHTNESS, Number(readStore('agp-brightness', '1')) || 1));
@@ -2449,7 +2456,6 @@ AgpPlayer.prototype.handleKey = function (event) {
         case 'f': case 'F': this.toggleFullscreen(); break;
         case 'd': case 'D': this.setDanmaku(!this.danmakuEnabled); break;
         case 'i': case 'I': this.togglePip(); break;
-        case 'b': case 'B': this.cycleBrightness(); break;
         case '<': case ',': this.stepRate(-1); break;
         case '>': case '.': this.stepRate(1); break;
         case 'Home': video.currentTime = 0; break;
@@ -2470,14 +2476,6 @@ AgpPlayer.prototype.handleKey = function (event) {
         event.preventDefault();
         this.showControls();
     }
-};
-
-AgpPlayer.prototype.cycleBrightness = function () {
-    var current = Math.round(this.brightness * 100);
-    var index = BRIGHTNESS_LEVELS.indexOf(current);
-    var next = BRIGHTNESS_LEVELS[(index + 1) % BRIGHTNESS_LEVELS.length];
-    this.setBrightness(next / 100);
-    this.flash('畫面亮度 ' + next + '%');
 };
 
 AgpPlayer.prototype.stepRate = function (direction) {
