@@ -1,7 +1,6 @@
 import 'package:agp_mobile/src/state/intro_skip.dart';
-import 'package:agp_mobile/src/state/tv_remote_protocol.dart';
 import 'package:agp_mobile/src/theme.dart';
-import 'package:agp_mobile/src/util/remote_keys.dart';
+import 'package:agp_mobile/src/tv/tv_player_widgets.dart';
 import 'package:agp_mobile/src/widgets/intro_skip_prompt.dart';
 import 'package:agp_mobile/src/widgets/playback_countdown_card.dart';
 import 'package:flutter/material.dart';
@@ -12,11 +11,11 @@ void main() {
   late ValueNotifier<double> clock;
   late bool running;
   late bool active;
-  late int skips, cancels, releases;
+  late int skips, cancels;
   setUp(() {
     clock = ValueNotifier(150);
     running = active = true;
-    skips = cancels = releases = 0;
+    skips = cancels = 0;
   });
   tearDown(() => clock.dispose());
   Future<void> show(WidgetTester tester,
@@ -31,13 +30,20 @@ void main() {
         clock: clock,
         intro: intro,
         episodeKey: episode,
-        tv: tv,
         canCount: () => running && active,
-        canFocus: () => active,
         onSkip: () => skips++,
         onCancel: () => cancels++,
-        onFocusReleased: () => releases++,
-        onNavigateControls: () {},
+        // 電視的卡片是播放頁給的: 倒數還是這裡在數, 只是換一張臉
+        builder: !tv
+            ? null
+            : (context, remaining, skip, cancel) => TvOfferCard(
+                  title: '即將跳過片頭',
+                  action: '立即跳過 ($remaining)',
+                  actionKey: const ValueKey('skip-intro'),
+                  cancelKey: const ValueKey('cancel-intro'),
+                  onAction: skip,
+                  onCancel: cancel,
+                ),
       ))),
     ));
     await tester.pump();
@@ -214,39 +220,35 @@ void main() {
     expect(skips, 1);
   });
 
-  for (final phone in [false, true]) {
-    testWidgets('TV confirms skip and navigates to cancel (phone=$phone)',
-        (tester) async {
-      await show(tester, tv: true);
-      clock.value = 154;
-      await tester.pump();
-      await tester.pump();
-      expect(tester.widget<FilledButton>(skip).focusNode!.hasFocus, isTrue);
-      if (phone) {
-        RemoteKeys.press(RemoteKey.right);
-      } else {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      }
-      await tester.pump();
-      expect(tester.widget<OutlinedButton>(cancel).focusNode!.hasFocus, isTrue);
-      if (phone) {
-        RemoteKeys.press(RemoteKey.ok);
-      } else {
-        await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      }
-      clock.value = 163;
-      await tester.pump();
-      expect(cancels, 1);
-      expect(skips, 0);
-      await show(tester, tv: true, episode: '2');
-      await tester.pump();
-      if (phone) {
-        RemoteKeys.press(RemoteKey.ok);
-      } else {
-        await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      }
-      await tester.pump();
-      expect(skips, 1);
-    });
-  }
+  testWidgets('TV card: same countdown, never takes the remote away',
+      (tester) async {
+    await show(tester, tv: true);
+    clock.value = 154;
+    await tester.pump();
+    await tester.pump();
+    expect(card, findsNothing, reason: '電視不用手機那張卡');
+    expect(find.byType(TvOfferCard), findsOneWidget);
+    expect(find.text('立即跳過 (9)'), findsOneWidget);
+    expect(FocusManager.instance.primaryFocus?.context?.widget,
+        isNot(isA<TvOfferCard>()));
+    // 方向鍵、確認鍵都不歸它管: 那是播放頁的事
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    expect(skips, 0);
+    expect(cancels, 0);
+    clock.value = 157;
+    await tester.pump();
+    expect(find.text('立即跳過 (6)'), findsOneWidget);
+    // 用滑鼠 / 空中飛鼠點得到
+    await tester.tap(cancel);
+    await tester.pump();
+    expect(cancels, 1);
+    expect(find.byType(TvOfferCard), findsNothing);
+    await show(tester, tv: true, episode: '2');
+    await tester.pump();
+    await tester.tap(skip);
+    await tester.pump();
+    expect(skips, 1);
+  });
 }

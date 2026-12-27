@@ -2,13 +2,20 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../state/intro_skip.dart';
 import 'playback_countdown_card.dart';
 
+/// Draws the countdown card when the default phone card is not wanted (TV).
+/// [onSkip] and [onCancel] dismiss the prompt the same way its own buttons do.
+typedef IntroSkipCardBuilder = Widget Function(BuildContext context,
+    int remaining, VoidCallback onSkip, VoidCallback onCancel);
+
 /// Listen to the clock without rebuilding the player on each position update.
 /// Only visibility crossings and whole countdown seconds rebuild this card.
+///
+/// The prompt never takes keyboard focus. On TV the player routes the confirm
+/// and back keys itself and calls [onSkip] / [onCancel].
 class IntroSkipPrompt extends StatefulWidget {
   const IntroSkipPrompt({
     super.key,
@@ -16,12 +23,9 @@ class IntroSkipPrompt extends StatefulWidget {
     required this.intro,
     required this.episodeKey,
     required this.canCount,
-    required this.canFocus,
     required this.onSkip,
     required this.onCancel,
-    required this.onFocusReleased,
-    required this.onNavigateControls,
-    this.tv = false,
+    this.builder,
     this.compact = false,
     this.seconds = 9,
   });
@@ -29,9 +33,10 @@ class IntroSkipPrompt extends StatefulWidget {
   final ValueListenable<double> clock;
   final IntroSkip intro;
   final String episodeKey;
-  final bool Function() canCount, canFocus;
-  final VoidCallback onSkip, onCancel, onFocusReleased, onNavigateControls;
-  final bool tv, compact;
+  final bool Function() canCount;
+  final VoidCallback onSkip, onCancel;
+  final IntroSkipCardBuilder? builder;
+  final bool compact;
   // Give late metadata or a seek into OP a fresh chance to cancel.
   final int seconds;
 
@@ -40,9 +45,6 @@ class IntroSkipPrompt extends StatefulWidget {
 }
 
 class IntroSkipPromptState extends State<IntroSkipPrompt> {
-  final _group = FocusNode(debugLabel: 'intro-offer');
-  final _skip = FocusNode(debugLabel: 'intro-skip');
-  final _cancel = FocusNode(debugLabel: 'intro-cancel');
   bool _visible = false;
   bool _acted = false;
   bool _skipPending = false;
@@ -51,8 +53,6 @@ class IntroSkipPromptState extends State<IntroSkipPrompt> {
   late double _lastPosition = widget.clock.value;
   late bool _wasCounting = widget.canCount();
   late int _remaining = widget.seconds;
-
-  bool get hasFocus => _group.hasFocus;
 
   @override
   void initState() {
@@ -71,7 +71,6 @@ class IntroSkipPromptState extends State<IntroSkipPrompt> {
     if (visible != _visible) {
       _generation++;
       _skipPending = false;
-      final release = !visible && hasFocus;
       _visible = visible;
       if (visible) {
         // Normal playback: OP - 6s shows nine seconds, OP + 3s skips.
@@ -81,15 +80,6 @@ class IntroSkipPromptState extends State<IntroSkipPrompt> {
             : position + widget.seconds;
       } else {
         _skipAt = null;
-      }
-      if (visible && widget.tv && widget.canFocus()) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _visible && widget.canFocus()) _skip.requestFocus();
-        });
-      } else if (release) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) widget.onFocusReleased();
-        });
       }
     } else if (visible && (!canCount || !_wasCounting)) {
       // Menus can cover the card while video keeps playing. Hold its remaining
@@ -154,63 +144,29 @@ class IntroSkipPromptState extends State<IntroSkipPrompt> {
   @override
   void dispose() {
     widget.clock.removeListener(_changed);
-    _group.dispose();
-    _skip.dispose();
-    _cancel.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     if (!_visible) return const SizedBox.shrink();
+    void skip() => _act(widget.onSkip);
+    void cancel() => _act(widget.onCancel);
+    final builder = widget.builder;
     return RepaintBoundary(
-      child: FocusTraversalGroup(
-        child: Focus(
-          focusNode: _group,
-          onKeyEvent: (_, event) {
-            if (event is KeyUpEvent) return KeyEventResult.ignored;
-            final key = event.logicalKey;
-            // Route TV arrows locally, including phone RemoteKeys events.
-            if (key == LogicalKeyboardKey.arrowRight) {
-              _cancel.requestFocus();
-              return KeyEventResult.handled;
-            }
-            if (key == LogicalKeyboardKey.arrowLeft) {
-              _skip.requestFocus();
-              return KeyEventResult.handled;
-            }
-            if (key == LogicalKeyboardKey.arrowUp ||
-                key == LogicalKeyboardKey.arrowDown) {
-              widget.onNavigateControls();
-              return KeyEventResult.handled;
-            }
-            if (key == LogicalKeyboardKey.select ||
-                key == LogicalKeyboardKey.enter ||
-                key == LogicalKeyboardKey.numpadEnter ||
-                key == LogicalKeyboardKey.space ||
-                key == LogicalKeyboardKey.gameButtonA) {
-              if (event is! KeyRepeatEvent) {
-                _act(_cancel.hasFocus ? widget.onCancel : widget.onSkip);
-              }
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
-          child: PlaybackCountdownCard(
-            key: const ValueKey('intro-countdown'),
-            title: '即將跳過片頭',
-            detail: '跳過片頭 · ${widget.intro.source}',
-            action: '立即跳過 ($_remaining)',
-            actionKey: const ValueKey('skip-intro'),
-            cancelKey: const ValueKey('cancel-intro'),
-            actionFocus: _skip,
-            cancelFocus: _cancel,
-            compact: widget.compact,
-            onAction: () => _act(widget.onSkip),
-            onCancel: () => _act(widget.onCancel),
-          ),
-        ),
-      ),
+      child: builder != null
+          ? builder(context, _remaining, skip, cancel)
+          : PlaybackCountdownCard(
+              key: const ValueKey('intro-countdown'),
+              title: '即將跳過片頭',
+              detail: '跳過片頭 · ${widget.intro.source}',
+              action: '立即跳過 ($_remaining)',
+              actionKey: const ValueKey('skip-intro'),
+              cancelKey: const ValueKey('cancel-intro'),
+              compact: widget.compact,
+              onAction: skip,
+              onCancel: cancel,
+            ),
     );
   }
 }

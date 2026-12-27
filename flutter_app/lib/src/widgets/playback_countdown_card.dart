@@ -13,15 +13,12 @@ class PlaybackCountdownCard extends StatelessWidget {
     required this.onCancel,
     this.actionKey,
     this.cancelKey,
-    this.actionFocus,
-    this.cancelFocus,
     this.compact = false,
   });
 
   final String title, detail, action;
   final VoidCallback onAction, onCancel;
   final Key? actionKey, cancelKey;
-  final FocusNode? actionFocus, cancelFocus;
   final bool compact;
 
   @override
@@ -57,7 +54,6 @@ class PlaybackCountdownCard extends StatelessWidget {
               Expanded(
                 child: FilledButton(
                   key: actionKey,
-                  focusNode: actionFocus,
                   onPressed: onAction,
                   style: FilledButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -75,7 +71,6 @@ class PlaybackCountdownCard extends StatelessWidget {
               const SizedBox(width: 8),
               OutlinedButton(
                 key: cancelKey,
-                focusNode: cancelFocus,
                 onPressed: onCancel,
                 style: OutlinedButton.styleFrom(
                   foregroundColor: Colors.white,

@@ -49,6 +49,7 @@ import '../state/intro_skip.dart';
 import '../state/tv_remote_host.dart';
 import '../state/tv_remote_protocol.dart';
 import '../theme.dart';
+import '../tv/tv_player_widgets.dart';
 import '../util/device.dart';
 import '../util/format.dart';
 import '../widgets/cast_sheet.dart';
@@ -56,8 +57,9 @@ import '../widgets/common.dart';
 import '../widgets/intro_skip_prompt.dart';
 import '../widgets/playback_countdown_card.dart';
 import '../widgets/seek_preview_card.dart';
-import '../widgets/tv_settings_list.dart';
 import 'tv_remote_page.dart';
+
+part 'watch_page_tv.dart';
 
 // --------------------------------------------------------------- 常數
 // 全部照抄 static/js/watch.js, 改了就跟網頁版對不起來了
@@ -202,6 +204,15 @@ const List<PlayerChoice<double>> kDanmakuSpeeds = [
   PlayerChoice(0.75, '慢'),
   PlayerChoice(1.0, '標準'),
   PlayerChoice(1.5, '快'),
+];
+
+/// 片頭要去哪裡查. 第一個是預設值.
+const List<PlayerChoice<String>> kOpeningSkipModes = [
+  PlayerChoice('aniskip-first', '片頭資料庫優先'),
+  PlayerChoice('danmaku-first', '彈幕優先'),
+  PlayerChoice('aniskip-only', '只用 AniSkip'),
+  PlayerChoice('danmaku-only', '只用彈幕'),
+  PlayerChoice('off', '關閉'),
 ];
 
 /// 網頁版那份鍵盤快速鍵在手機上沒有意義, 換成同樣位置的手勢說明
@@ -398,7 +409,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   bool _skipDismissed = false;
   int _introTimeline = 0;
   final _introPromptKey = GlobalKey<IntroSkipPromptState>();
-  bool _introBackVisible = false;
   StreamSubscription<bool>? _pipSubscription;
   StreamSubscription<String>? _pipActionSubscription;
   bool _pipActive = false;
@@ -507,19 +517,19 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   bool _boosting = false;
   double _boostFrom = 1;
 
-  // ------------------------------------------------------------- 遙控器
-  /// 整個播放區. 控制列收起來的時候焦點停在這裡, 方向鍵拿來倒退 / 快轉.
+  // ------------------------------------------------------------- 遙控器 / 鍵盤
+  /// 整個播放區. 電視上整頁只有這一個焦點節點, 每一下按鍵都由電視那一層
+  /// (watch_page_tv.dart) 接走; 手機接了鍵盤的時候, 控制列收起來焦點也停在
+  /// 這裡, 方向鍵拿來倒退 / 快轉.
   final FocusNode _playerFocus = FocusNode(debugLabel: 'player-surface');
 
-  /// 播放鍵. 叫出控制列時焦點從這一顆開始.
+  /// 播放鍵. 手機接鍵盤時, 叫出控制列焦點從這一顆開始.
   final FocusNode _playFocus = FocusNode(debugLabel: 'player-play');
 
-  final FocusNode _timelineFocus = FocusNode(debugLabel: 'player-timeline');
-  final FocusNode _qualityFocus = FocusNode(debugLabel: 'player-quality');
-  final FocusNode _episodesFocus = FocusNode(debugLabel: 'player-episodes');
-  final FocusNode _rateFocus = FocusNode(debugLabel: 'player-rate');
-  final FocusNode _backFocus = FocusNode(debugLabel: 'player-back');
-  bool _timelineEditing = false;
+  /// 電視蓋在影片上的那一層. 返回鍵要先問它還有沒有東西可以收.
+  final GlobalKey<_TvChromeState> _tvChrome = GlobalKey<_TvChromeState>();
+
+  /// 電視的右側面板開著. 這段時間控制列不自己收, 片頭跟下一集的倒數也先停住.
   bool _settingsOpen = false;
 
   /// 電視上: 手機遙控拖進度條時叫這個
@@ -668,7 +678,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     // 最後一筆進度要在把 _clock 收掉之前記. _syncTime() 的前半段是同步的,
     // noteWatchTime() 當場就跑完, 所以下面的 flush 與通知都看得到它.
     _noteFinalPosition();
-    _timelineEditing = false;
     final deleteCompleted =
         prefs.downloadAutoDeleteWatched && _ended && store.isDownloaded(_sn);
     final controller = _controller;
@@ -696,11 +705,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     _qualities.dispose();
     _playerFocus.dispose();
     _playFocus.dispose();
-    _qualityFocus.dispose();
-    _episodesFocus.dispose();
-    _rateFocus.dispose();
-    _backFocus.dispose();
-    _timelineFocus.dispose();
     // 離開播放頁就把進度落盤, 不要留著那一秒的 debounce 在後面等 —— 使用者
     // 退出去之後馬上把 app 滑掉的話, 那一秒就是進度不見的那一秒.
     unawaited(state.flushWatchTimesToDisk());
@@ -1122,7 +1126,9 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
       }
       setState(() {
         _initialising = false;
-        _error = state.offline ? '離線中，而且這一集沒有下載到手機。' : '播放失敗: $error';
+        _error = state.offline
+            ? '離線中，而且這一集沒有下載到${Device.tv ? '這台裝置' : '手機'}。'
+            : '播放失敗: $error';
       });
       return;
     }
@@ -2761,6 +2767,46 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     _flashMessage(label);
   }
 
+  // 下面這幾個是播放設定裡各列的動作. 手機的底部選單跟電視的右側面板共用,
+  // 兩邊才不會一邊改了另一邊忘記.
+
+  void _setDanmakuOpacity(int value) {
+    setState(() => _danmakuOpacity = value);
+    unawaited(state.savePref(() => prefs.setDanmakuOpacity(value)));
+  }
+
+  void _setDanmakuArea(double value) {
+    setState(() => _danmakuArea = value);
+    unawaited(state.savePref(() => prefs.setDanmakuArea(value)));
+  }
+
+  void _setDanmakuScale(double value) {
+    setState(() => _danmakuScale = value);
+    unawaited(state.savePref(() => prefs.setDanmakuScale(value)));
+  }
+
+  void _setDanmakuSpeed(double value) {
+    setState(() => _danmakuSpeed = value);
+    unawaited(state.savePref(() => prefs.setDanmakuSpeed(value)));
+  }
+
+  void _setOpeningSkipMode(String value) {
+    unawaited(state.savePref(() => prefs.setOpeningSkipMode(value)).then((_) {
+      if (!mounted) return;
+      // 選單上顯示的是設定裡現在的值, 存好了要重畫一次
+      setState(() {});
+      unawaited(_loadOpeningSkip());
+    }));
+  }
+
+  void _setAutoNext(bool value) {
+    setState(() => _autoNext = value);
+    _nextTimer?.cancel();
+    final next = _nextOffer;
+    if (value && next != null) _offerNext(next, fromEnding: _nextFromEnding);
+    unawaited(state.savePref(() => prefs.setAutoNext(value)));
+  }
+
   Future<void> _setFullscreen(bool on) async {
     setState(() => _fullscreen = on);
     if (on) {
@@ -2806,7 +2852,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   /// 控制列收起來了, 焦點不能還留在看不見的按鈕上 —— 不然下一次按左右是在
   /// 看不見的按鈕之間移動, 而不是倒退 / 快進.
   void _reclaimFocus() {
-    if (_introPromptKey.currentState?.hasFocus ?? false) return;
     if (_playerFocus.hasFocus && !_playerFocus.hasPrimaryFocus) {
       _playerFocus.requestFocus();
     }
@@ -2817,112 +2862,20 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     _armIdle();
   }
 
+  void _hideControls() {
+    _idleTimer?.cancel();
+    if (_controlsVisible) setState(() => _controlsVisible = false);
+  }
+
+  /// 給電視那一層用: 它改了播放頁的狀態 (面板開關、開始 / 結束拖曳), 整頁
+  /// 要跟著重畫.
+  void _rebuild(VoidCallback change) {
+    if (mounted) setState(change);
+  }
+
   void _focusPlay() {
     _showControls();
-    // 電視收起控制列時會卸下按鈕, 要等重建後才有可接收焦點的節點.
-    if (_playFocus.context != null) {
-      _playFocus.requestFocus();
-    } else {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _controlsVisible && _playerFocus.hasFocus) {
-          _playFocus.requestFocus();
-        }
-      });
-    }
-  }
-
-  void _finishTimelineEdit({bool commit = false, bool focusPlay = true}) {
-    if (!mounted || !_timelineEditing) return;
-    final target = _scrubValue;
-    setState(() {
-      _timelineEditing = false;
-      _scrubbing = false;
-    });
-    if (commit) unawaited(_seekTo(target));
-    _armIdle();
-    if (focusPlay) _focusPlay();
-  }
-
-  KeyEventResult _onTimelineKey(FocusNode node, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    final key = event.logicalKey;
-    final horizontal = key == LogicalKeyboardKey.arrowLeft ||
-        key == LogicalKeyboardKey.arrowRight;
-    final vertical = key == LogicalKeyboardKey.arrowUp ||
-        key == LogicalKeyboardKey.arrowDown;
-    if (_isConfirmKey(key)) {
-      if (event is KeyRepeatEvent) return KeyEventResult.handled;
-      if (_timelineEditing) {
-        _finishTimelineEdit(commit: true);
-      } else if (_canSeek && _playableDuration > 0) {
-        _idleTimer?.cancel();
-        setState(() {
-          _timelineEditing = true;
-          _scrubbing = true;
-          _scrubValue = _clampSeek(_positionNow());
-        });
-      }
-      return KeyEventResult.handled;
-    }
-    if (_timelineEditing && horizontal) {
-      final direction = key == LogicalKeyboardKey.arrowRight ? 1 : -1;
-      setState(() =>
-          _scrubValue = _clampSeek(_scrubValue + direction * kSkipSeconds));
-      return KeyEventResult.handled;
-    }
-    if (vertical || horizontal) {
-      _finishTimelineEdit(focusPlay: false);
-      _armIdle();
-      if (key == LogicalKeyboardKey.arrowDown) {
-        node.focusInDirection(TraversalDirection.down);
-      } else {
-        _focusPlay();
-      }
-      return KeyEventResult.handled;
-    }
-    if (_timelineEditing &&
-        (key == LogicalKeyboardKey.escape ||
-            key == LogicalKeyboardKey.goBack)) {
-      _finishTimelineEdit();
-      return KeyEventResult.handled;
-    }
-    // 媒體快進/暫停仍由播放區處理; 先取消尚未確認的進度.
-    if (_timelineEditing && key.keyLabel.startsWith('Media')) {
-      _finishTimelineEdit();
-    }
-    return KeyEventResult.ignored;
-  }
-
-  KeyEventResult _onFooterKey(FocusNode node, KeyEvent event) {
-    if (Device.tv &&
-        event is! KeyUpEvent &&
-        event.logicalKey == LogicalKeyboardKey.arrowUp) {
-      _focusPlay();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  KeyEventResult _onTopToolsKey(FocusNode node, KeyEvent event) {
-    if (!Device.tv || event is KeyUpEvent) return KeyEventResult.ignored;
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowDown) {
-      _focusPlay();
-    } else if (key == LogicalKeyboardKey.arrowUp) {
-      _armIdle(); // stay on this row at the top edge
-    } else if (key == LogicalKeyboardKey.arrowLeft ||
-        key == LogicalKeyboardKey.arrowRight) {
-      final row = [_backFocus, _rateFocus, _qualityFocus, _episodesFocus];
-      final at = row.indexWhere((focus) => focus.hasFocus);
-      if (at < 0) return KeyEventResult.ignored;
-      final target = (at + (key == LogicalKeyboardKey.arrowRight ? 1 : -1))
-          .clamp(0, row.length - 1);
-      row[target].requestFocus();
-      _armIdle();
-    } else {
-      return KeyEventResult.ignored;
-    }
-    return KeyEventResult.handled;
+    if (_playFocus.context != null) _playFocus.requestFocus();
   }
 
   void _toggleControls() {
@@ -2931,8 +2884,10 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     _armIdle();
   }
 
-  // =============================================================== 遙控器 / 鍵盤
+  // =============================================================== 鍵盤
 
+  /// 手機 / 平板接了鍵盤時的按鍵. 電視不走這裡, 見 watch_page_tv.dart.
+  ///
   /// 按鍵先送到拿著焦點的那一個, 沒人處理才一路往上交. 這個 Focus 包著整個
   /// 播放區, 所以控制列上的按鈕沒用到的鍵也都會經過這裡.
   ///
@@ -2940,7 +2895,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   /// 確認 = 暫停 / 播放, 上下 = 叫出控制列. 焦點在控制列的按鈕上時, 方向鍵
   /// 照常在按鈕之間移動.
   KeyEventResult _onPlayerKey(FocusNode node, KeyEvent event) {
-    if (_settingsOpen) return KeyEventResult.ignored;
     if (event is KeyUpEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     final repeat = event is KeyRepeatEvent;
@@ -3040,42 +2994,22 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   void _onIntroClock() {
     if (!mounted) return;
     _maybeOfferEnding();
-    if (!Device.tv) return;
-    final visible = _introVisible;
-    if (visible != _introBackVisible) {
-      // PopScope must update when the OP enters/exits even with controls hidden.
-      setState(() => _introBackVisible = visible);
-    }
   }
 
   void _dismissOpening() {
     setState(() => _skipDismissed = true);
-    if (Device.tv && !_settingsOpen) _playerFocus.requestFocus();
   }
 
-  /// 電視上的返回鍵: 下一集的倒數、開著的控制列先收掉, 都沒有才離開.
-  bool get _tvBackConsumes =>
-      _timelineEditing ||
-      _nextOffer != null ||
-      _introVisible ||
-      (_controlsVisible && _showsPlaying);
-
+  /// 電視上的返回鍵: 開著的面板、提示卡、控制列一層一層先收掉, 都沒有才離開.
   void _tvBack() {
-    if (_timelineEditing) {
-      _finishTimelineEdit();
-      return;
+    if (_tvChrome.currentState?.handleBack() ?? false) return;
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) {
+      navigator.pop();
+    } else {
+      // 播放頁就是最底下那一頁 (不會發生在正式流程裡): 交給系統
+      unawaited(SystemNavigator.pop());
     }
-    if (_nextOffer != null) {
-      _cancelNext();
-      return;
-    }
-    if (_introVisible) {
-      _dismissOpening();
-      return;
-    }
-    _idleTimer?.cancel();
-    setState(() => _controlsVisible = false);
-    _reclaimFocus();
   }
 
   // =============================================================== 手機遙控
@@ -3421,7 +3355,8 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
       _nextOffer = next;
       _nextCountdown = kNextEpisodeCountdown;
       _nextFromEnding = fromEnding;
-      _controlsVisible = true;
+      // 電視上那張提示卡自己就夠了, 不必連控制列一起蓋上來
+      if (!Device.tv) _controlsVisible = true;
     });
     if (!_autoNext) return;
     _nextTimer?.cancel();
@@ -3466,7 +3401,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
       _nextOffer = null;
       if (_nextFromEnding) _endingDismissed = true;
     });
-    if (Device.tv && !_settingsOpen) _focusPlay();
   }
 
   void _playNextOffer(SeriesEpisode next) {
@@ -3513,7 +3447,13 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     // 自己重畫那顆愛心 —— 以前是靠 AppState 一通知整個 app 跟著重建才順便
     // 換掉的, 那個代價是播放中每十秒整頁重建一次
     setState(() {});
-    toast(context, added ? '已加入收藏。' : '已取消收藏。');
+    final message = added ? '已加入收藏。' : '已取消收藏。';
+    // 電視全螢幕底下跳一條手機那種通知很突兀, 用播放器自己的提示
+    if (Device.tv) {
+      _flashMessage(message);
+    } else {
+      toast(context, message);
+    }
   }
 
   Future<void> _saveToPhone() async {
@@ -3554,7 +3494,8 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     _routeIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
     _schedulePipSync();
     return PopScope(
-      canPop: Device.tv ? !_tvBackConsumes : !_fullscreen,
+      // 電視: 一律先攔下來, 由 _tvBack 決定是收掉一層還是真的離開
+      canPop: !Device.tv && !_fullscreen,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (Device.tv) {
@@ -3870,7 +3811,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
         final controller = _controller;
         final ready = controller != null && controller.value.isInitialized;
         final intro = _effectiveIntro;
-        final introEpisode = _sn;
 
         if (_pipActive) {
           return ColoredBox(
@@ -3878,10 +3818,56 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
               child: ready ? _fitted(controller) : const SizedBox.shrink());
         }
 
+        // 影片跟彈幕兩邊共用; 蓋在上面的那一層 (控制列、選單、提示) 電視有
+        // 自己的一套
+        final picture = <Widget>[
+          if (_chromecasting)
+            _chromecastPanel(mobileInline: mobileInline)
+          else if (ready)
+            _fitted(controller)
+          else
+            _poster(),
+          // 投放中彈幕不畫: 手機上看不到影片, 電視那頭又畫不了 ASS
+          if (_danmakuOn && _danmaku.isNotEmpty && !_chromecasting)
+            Positioned.fill(
+              // 時鐘直接交給彈幕層, 不要在這裡包 ValueListenableBuilder
+              // —— 那等於每一幀重建一次整個彈幕層
+              child: DanmakuOverlay(
+                comments: _danmaku,
+                position: _positionNow,
+                timeline: _danmakuTimeline,
+                rate: _boosting ? 2 : _rate,
+                playing: _playing &&
+                    !_scrubbing &&
+                    _pendingSeek == null &&
+                    !_buffering,
+                buffering: _buffering && !_scrubbing && _pendingSeek == null,
+                enabled: _danmakuOn,
+                opacity: _danmakuOpacity / 100,
+                area: _danmakuArea,
+                scale: _danmakuScale,
+                speed: _danmakuSpeed,
+                lowPower: Device.tv,
+              ),
+            ),
+        ];
+
+        if (Device.tv) {
+          return ColoredBox(
+            color: Colors.black,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                ...picture,
+                _TvChrome(key: _tvChrome, page: this),
+              ],
+            ),
+          );
+        }
+
         return Focus(
             focusNode: _playerFocus,
-            // 電視一進來就要能用方向鍵; 手機只有接了鍵盤、按到這裡才會拿到
-            autofocus: Device.tv,
+            // 手機只有接了鍵盤、按到這裡才會拿到
             onKeyEvent: _onPlayerKey,
             child: ColoredBox(
               color: Colors.black,
@@ -3889,37 +3875,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (_chromecasting)
-                        _chromecastPanel(mobileInline: mobileInline)
-                      else if (ready)
-                        _fitted(controller)
-                      else
-                        _poster(),
-                      // 投放中彈幕不畫: 手機上看不到影片, 電視那頭又畫不了 ASS
-                      if (_danmakuOn && _danmaku.isNotEmpty && !_chromecasting)
-                        Positioned.fill(
-                          // 時鐘直接交給彈幕層, 不要在這裡包 ValueListenableBuilder
-                          // —— 那等於每一幀重建一次整個彈幕層
-                          child: DanmakuOverlay(
-                            comments: _danmaku,
-                            position: _positionNow,
-                            timeline: _danmakuTimeline,
-                            rate: _boosting ? 2 : _rate,
-                            playing: _playing &&
-                                !_scrubbing &&
-                                _pendingSeek == null &&
-                                !_buffering,
-                            buffering: _buffering &&
-                                !_scrubbing &&
-                                _pendingSeek == null,
-                            enabled: _danmakuOn,
-                            opacity: _danmakuOpacity / 100,
-                            area: _danmakuArea,
-                            scale: _danmakuScale,
-                            speed: _danmakuSpeed,
-                            lowPower: Device.tv,
-                          ),
-                        ),
+                      ...picture,
                       if ((_initialising || (!ready && !_chromecasting)) &&
                           _error.isEmpty)
                         Center(
@@ -3939,18 +3895,14 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                       AnimatedOpacity(
                         key: const ValueKey('player-controls'),
                         opacity: _controlsVisible ? 1 : 0,
-                        duration: Device.tv
-                            ? Duration.zero
-                            : const Duration(milliseconds: 180),
+                        duration: const Duration(milliseconds: 180),
                         child: IgnorePointer(
                           ignoring: !_controlsVisible,
                           // 時間跟進度條一秒動十次. 收起來的時候 AnimatedOpacity
                           // 不再是重畫的邊界, 沒有這一層的話那十次會一路往上把
                           // 整個頁面拖去重畫.
-                          child: Device.tv && (!_controlsVisible || _settingsOpen)
-                              ? const SizedBox.shrink()
-                              : RepaintBoundary(
-                                  child: _controls(mobileInline: mobileInline)),
+                          child: RepaintBoundary(
+                              child: _controls(mobileInline: mobileInline)),
                         ),
                       ),
                       if (!_skipDismissed && intro != null)
@@ -3965,46 +3917,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                                           ? MediaQuery.paddingOf(context).bottom
                                           : 0),
                                   size.height - 140),
-                          child: IntroSkipPrompt(
-                            key: _introPromptKey,
-                            clock: _clock,
-                            intro: intro,
-                            episodeKey: '$_sn:$_introTimeline',
-                            tv: Device.tv,
-                            compact: mobileInline,
-                            canCount: () =>
-                                _sn == introEpisode &&
-                                _effectiveIntro == intro &&
-                                !_skipDismissed &&
-                                _showsPlaying &&
-                                !_buffering &&
-                                !_ended &&
-                                !_scrubbing &&
-                                _pendingSeek == null &&
-                                !_background &&
-                                !_settingsOpen &&
-                                _routeIsCurrent,
-                            canFocus: () =>
-                                !_settingsOpen &&
-                                !_background &&
-                                _routeIsCurrent &&
-                                !_timelineEditing,
-                            onSkip: () {
-                              if (_sn == introEpisode && _effectiveIntro == intro) {
-                                _skipOpening(intro);
-                              }
-                            },
-                            onCancel: _dismissOpening,
-                            onNavigateControls: _focusPlay,
-                            onFocusReleased: () {
-                              if (Device.tv &&
-                                  mounted &&
-                                  !_settingsOpen &&
-                                  _routeIsCurrent) {
-                                _playerFocus.requestFocus();
-                              }
-                            },
-                          ),
+                          child: _introPrompt(intro, compact: mobileInline),
                         ),
                       if (!_scrubbing && (_flash.isNotEmpty || _hud.isNotEmpty))
                         _hudChip(),
@@ -4033,6 +3946,45 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
             ));
       },
     );
+  }
+
+  /// 「即將跳過片頭」那張倒數卡. 倒數的規矩 (什麼時候算秒、什麼時候停住) 手機
+  /// 跟電視是同一套, 只有卡片的長相不一樣 —— 電視的由 [builder] 畫.
+  Widget _introPrompt(IntroSkip intro,
+      {bool compact = false, IntroSkipCardBuilder? builder}) {
+    final episode = _sn;
+    return IntroSkipPrompt(
+      key: _introPromptKey,
+      clock: _clock,
+      intro: intro,
+      episodeKey: '$_sn:$_introTimeline',
+      compact: compact,
+      builder: builder,
+      canCount: () =>
+          _sn == episode &&
+          _effectiveIntro == intro &&
+          !_skipDismissed &&
+          _showsPlaying &&
+          !_buffering &&
+          !_ended &&
+          !_scrubbing &&
+          _pendingSeek == null &&
+          !_background &&
+          !_settingsOpen &&
+          _routeIsCurrent,
+      onSkip: () {
+        if (_sn == episode && _effectiveIntro == intro) _skipOpening(intro);
+      },
+      onCancel: _dismissOpening,
+    );
+  }
+
+  /// 選集要照什麼分組排. 伺服器給了分組就照它的, 沒有就是片庫裡那幾集一組.
+  List<SeriesGroup> _episodeGroups() {
+    final info = _series;
+    return info != null && info.groups.isNotEmpty
+        ? info.groups
+        : [SeriesGroup(name: '', episodes: _orderedEpisodes())];
   }
 
   Widget _fitted(VideoPlayerController controller) {
@@ -4168,7 +4120,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   /// 投放的兩顆鍵: AirPlay (iOS, 一直都在) 跟 Chromecast (附近找得到裝置、
   /// 或是正連著的時候才出現 —— Google 的投放按鈕規範也是這樣).
   List<Widget> _castButtons({Color? foregroundColor}) {
-    if (Device.tv) return const [];
     return [
       if (AirPlay.supported)
         Tooltip(
@@ -4343,7 +4294,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   // ------------------------------------------------------------- 手勢層
 
   Widget _gestureLayer(Size size, {Widget? child}) {
-    final levelGestures = !Device.tv &&
+    final levelGestures =
         prefs.playerLevelGestures(isTablet: Device.isTablet(context));
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -4412,15 +4363,10 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                     top: 6,
                     child: SafeArea(
                       bottom: false,
-                      child: Focus(
-                          canRequestFocus: false,
-                          skipTraversal: true,
-                          onKeyEvent: _onTopToolsKey,
-                          child: Row(
+                      child: Row(
                             children: [
                               if (_fullscreen)
                                 IconButton(
-                                  focusNode: _backFocus,
                                   icon: const Icon(Icons.arrow_back_rounded,
                                       color: Colors.white),
                                   tooltip: '返回',
@@ -4429,12 +4375,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                                   // 從觀看紀錄點進來的人要按兩次才回得去.
                                   // 先收掉全螢幕再 pop, 免得上一頁閃一下橫的.
                                   onPressed: () async {
-                                    // 電視一直都是全螢幕, 返回鍵又會先收控制列 ——
-                                    // 這一顆是「真的要走」
-                                    if (Device.tv) {
-                                      Navigator.of(context).pop();
-                                      return;
-                                    }
                                     if (_fullscreen) {
                                       await _setFullscreen(false);
                                     }
@@ -4461,16 +4401,14 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                               _qualityMenu(),
                               // 連過電視的人才擺出來, 沒有電視的人不必多一顆看不懂的鍵.
                               // 圖示不用投放的那一個: 那是 Chromecast 的
-                              if (!Device.tv &&
-                                  (state.tvRemote.connected ||
-                                      state.tvRemote.saved.isNotEmpty))
+                              if (state.tvRemote.connected ||
+                                  state.tvRemote.saved.isNotEmpty)
                                 _barButton(Icons.connected_tv_rounded, '在電視上播放',
                                     () => unawaited(_castToTv())),
                               _barButton(Icons.video_library_outlined, '選集',
-                                  _openEpisodeSheet,
-                                  focusNode: _episodesFocus),
+                                  _openEpisodeSheet),
                             ],
-                          )),
+                          ),
                     ),
                   ),
                 Positioned(
@@ -4482,7 +4420,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                       compact: constraints.maxWidth < 600 ||
                           (_fullscreen && constraints.maxHeight < 400),
                     )),
-                if (_scrubbing && !_timelineEditing)
+                if (_scrubbing)
                   _previewOverlay(constraints, mobileInline: mobileInline),
               ],
             ));
@@ -4494,8 +4432,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
         current: _rate,
         choices: [for (final r in kPlaybackRates) PlayerChoice(r, '${r}x')],
         onPick: (r) => unawaited(_setRate(r)),
-        focusNode: _rateFocus,
-        menuTitle: '播放速度',
         onSurface: onSurface,
       );
 
@@ -4508,10 +4444,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
           choices: _qualityChoices(options).reversed.toList(),
           onOpen: _loadQualities,
           onPick: (r) => unawaited(_switchQuality(r)),
-          focusNode: _qualityFocus,
-          menuTitle: '畫質',
-          refreshedChoices: () =>
-              _qualityChoices(_qualities.value).reversed.toList(),
           onSurface: onSurface,
         ),
       );
@@ -4553,40 +4485,8 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
       required T current,
       required List<PlayerChoice<T>> choices,
       required ValueChanged<T> onPick,
-      required FocusNode focusNode,
-      required String menuTitle,
-      List<PlayerChoice<T>> Function()? refreshedChoices,
       bool onSurface = false,
       Future<void> Function()? onOpen}) {
-    if (Device.tv) {
-      return AnimatedBuilder(
-        animation: focusNode,
-        builder: (context, _) => Material(
-          color:
-              focusNode.hasFocus ? const Color(0x5539C5BB) : Colors.transparent,
-          shape: RoundedRectangleBorder(
-              side: BorderSide(
-                  width: 3,
-                  color: focusNode.hasFocus
-                      ? AgpColors.focusRing
-                      : Colors.transparent)),
-          child: InkWell(
-            focusNode: focusNode,
-            onTap: () => unawaited(_openTopMenu(
-                menuTitle, current, choices, onPick, focusNode,
-                onOpen: onOpen, refreshedChoices: refreshedChoices)),
-            child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-                child: Text(label,
-                    style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800))),
-          ),
-        ),
-      );
-    }
     return PopupMenuButton<T>(
       tooltip: label,
       onOpened: () {
@@ -4632,46 +4532,8 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openTopMenu<T>(String title, T current,
-      List<PlayerChoice<T>> choices, ValueChanged<T> onPick, FocusNode focus,
-      {Future<void> Function()? onOpen,
-      List<PlayerChoice<T>> Function()? refreshedChoices}) async {
-    _idleTimer?.cancel();
-    setState(() => _settingsOpen = true);
-    unawaited(onOpen?.call());
-    final picked = await _choosePlayerOption(title, choices, current,
-        refreshedChoices: refreshedChoices);
-    if (!mounted) return;
-    setState(() => _settingsOpen = false);
-    if (picked != null) onPick(picked);
-    _showControls();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _controlsVisible && !_settingsOpen) focus.requestFocus();
-    });
-  }
-
   Widget _playbackButtons({bool compact = false}) {
-    return Focus(
-        canRequestFocus: false,
-        skipTraversal: true,
-        onKeyEvent: (node, event) {
-          if (Device.tv &&
-              event is! KeyUpEvent &&
-              event.logicalKey == LogicalKeyboardKey.arrowUp) {
-            _qualityFocus.requestFocus();
-            _armIdle();
-            return KeyEventResult.handled;
-          }
-          if (Device.tv &&
-              event is! KeyUpEvent &&
-              event.logicalKey == LogicalKeyboardKey.arrowDown) {
-            _showControls();
-            _timelineFocus.requestFocus();
-            return KeyEventResult.handled;
-          }
-          return KeyEventResult.ignored;
-        },
-        child: Row(
+    return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             _roundButton(
@@ -4699,7 +4561,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
               focusNode: _playFocus,
             ),
           ],
-        ));
+        );
   }
 
   Widget _roundButton(IconData icon, VoidCallback onTap,
@@ -4768,9 +4630,9 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
         padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           IgnorePointer(
-              ignoring: _scrubbing && !_timelineEditing,
+              ignoring: _scrubbing,
               child: Opacity(
-                  opacity: _scrubbing && !_timelineEditing ? 0 : 1,
+                  opacity: _scrubbing ? 0 : 1,
                   child: Row(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
@@ -4800,11 +4662,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                       ]))),
           _timeline(),
           if (!mobileInline)
-            Focus(
-                canRequestFocus: false,
-                skipTraversal: true,
-                onKeyEvent: _onFooterKey,
-                child: Row(children: [
+            Row(children: [
                   _barButton(Icons.skip_next_rounded, '下一集',
                       _neighbour(1) == null ? null : () => _goRelative(1)),
                   Expanded(
@@ -4835,22 +4693,20 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                           kAspectModes[(index + 1) % kAspectModes.length]
                               .value));
                     }),
-                  // 電視沒有不是全螢幕的版面
-                  if (!Device.tv)
-                    _barButton(
-                        _fullscreen
-                            ? Icons.fullscreen_exit_rounded
-                            : Icons.fullscreen_rounded,
-                        _fullscreen ? '離開全螢幕' : '全螢幕',
-                        () => unawaited(_setFullscreen(!_fullscreen))),
-                ])),
+                  _barButton(
+                      _fullscreen
+                          ? Icons.fullscreen_exit_rounded
+                          : Icons.fullscreen_rounded,
+                      _fullscreen ? '離開全螢幕' : '全螢幕',
+                      () => unawaited(_setFullscreen(!_fullscreen))),
+                ]),
         ]),
       ),
     );
   }
 
   Widget _timeline() {
-    final timeline = ValueListenableBuilder<double>(
+    return ValueListenableBuilder<double>(
       valueListenable: _clock,
       builder: (context, position, _) {
         final shown = _scrubbing ? _scrubValue : position;
@@ -4921,41 +4777,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
         );
       },
     );
-    if (!Device.tv) return timeline;
-    // Material Slider 的預設快捷鍵會把「上」當加進度. 電視另設導覽節點,
-    // 只有按 OK 進入調整後才接受左右, 也不在每次按鍵時抽取影片縮圖.
-    return Focus(
-      focusNode: _timelineFocus,
-      onKeyEvent: _onTimelineKey,
-      onFocusChange: (focused) {
-        if (!focused) _finishTimelineEdit(focusPlay: false);
-      },
-      child: ListenableBuilder(
-        listenable: _timelineFocus,
-        child: ExcludeFocus(child: timeline),
-        builder: (context, child) => Semantics(
-          label: '播放進度',
-          hint: _timelineEditing ? '左右調整, OK 確認, 返回取消' : '按 OK 調整進度',
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(
-                  color: _timelineFocus.hasFocus
-                      ? AgpColors.accent
-                      : Colors.transparent,
-                  width: 2,
-                ),
-              ),
-              child: child,
-            ),
-            if (_timelineFocus.hasFocus)
-              Text(_timelineEditing ? '左右調整 · OK 確認 · 返回取消' : '按 OK 調整進度',
-                  style: const TextStyle(fontSize: 12, color: Colors.white)),
-          ]),
-        ),
-      ),
-    );
   }
 
   /// 控制列一顆鍵佔多寬. 動畫瘋的圖示看起來大約 24, 一格 48 —— 圖示照抄,
@@ -4964,9 +4785,8 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   static const double kBarSlot = 48;
 
   Widget _barButton(IconData icon, String tooltip, VoidCallback? onTap,
-      {bool active = false, Color? foregroundColor, FocusNode? focusNode}) {
+      {bool active = false, Color? foregroundColor}) {
     return IconButton(
-      focusNode: focusNode,
       tooltip: tooltip,
       iconSize: kBarIcon,
       constraints:
@@ -5470,28 +5290,10 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   // ------------------------------------------------------------- 各種 sheet
 
   void _openEpisodeSheet() {
-    final info = _series;
-    final groups = info != null && info.groups.isNotEmpty
-        ? info.groups
-        : [SeriesGroup(name: '', episodes: _orderedEpisodes())];
-    if (Device.tv) {
-      final choices = [
-        for (final group in groups)
-          for (final episode in group.episodes)
-            PlayerChoice(
-                episode,
-                '${group.name.isEmpty ? '' : '${group.name} · '}'
-                '${episodeLabel(episode.episode)}')
-      ];
-      if (choices.isEmpty) return;
-      unawaited(_openTopMenu('選集', _currentEpisode ?? choices.first.value,
-          choices, (episode) => unawaited(_switchTo(episode)), _episodesFocus));
-      return;
-    }
+    final groups = _episodeGroups();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      sheetAnimationStyle: Device.tv ? AnimationStyle.noAnimation : null,
       builder: (sheetContext) => DraggableScrollableSheet(
         expand: false,
         initialChildSize: 0.55,
@@ -5537,16 +5339,14 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     );
   }
 
+  /// 手機 / 平板的播放設定. 電視的在右側面板, 見 watch_page_tv.dart ——
+  /// 兩邊列的是同一批設定, 改的也是下面同一組 _setXxx.
   void _openSettingsSheet() {
-    _finishTimelineEdit(focusPlay: false);
     _idleTimer?.cancel();
-    if (Device.tv) setState(() => _settingsOpen = true);
     unawaited(_loadQualities());
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      requestFocus: true,
-      sheetAnimationStyle: Device.tv ? AnimationStyle.noAnimation : null,
       builder: (sheetContext) => StatefulBuilder(
         builder: (context, setSheetState) {
           void refresh(VoidCallback action) {
@@ -5554,8 +5354,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
             setSheetState(() {});
           }
 
-          return TvSettingsList(
-              child: SafeArea(
+          return SafeArea(
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -5569,7 +5368,6 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                         .toList(),
                     _rate,
                     (value) => refresh(() => unawaited(_setRate(value))),
-                    autofocus: true,
                   ),
                   // 清單是開這張選單時才去問的, 用 ValueNotifier 而不是頁面的
                   // setState —— StatefulBuilder 在另一棵樹上, 頁面重建帶不動它
@@ -5599,26 +5397,13 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                   ),
                   _pickerTile<String>(
                     '跳過片頭',
-                    switch (prefs.openingSkipMode) {
-                      'danmaku-first' => '彈幕優先',
-                      'aniskip-only' => '只用 AniSkip',
-                      'danmaku-only' => '只用彈幕',
-                      'off' => '關閉',
-                      _ => '片頭資料庫優先',
-                    },
-                    const [
-                      PlayerChoice('aniskip-first', '片頭資料庫優先'),
-                      PlayerChoice('danmaku-first', '彈幕優先'),
-                      PlayerChoice('aniskip-only', '只用 AniSkip'),
-                      PlayerChoice('danmaku-only', '只用彈幕'),
-                      PlayerChoice('off', '關閉'),
-                    ],
+                    kOpeningSkipModes
+                        .firstWhere((m) => m.value == prefs.openingSkipMode,
+                            orElse: () => kOpeningSkipModes.first)
+                        .label,
+                    kOpeningSkipModes,
                     prefs.openingSkipMode,
-                    (value) => refresh(() {
-                      unawaited(state
-                          .savePref(() => prefs.setOpeningSkipMode(value))
-                          .then((_) => _loadOpeningSkip()));
-                    }),
+                    (value) => refresh(() => _setOpeningSkipMode(value)),
                   ),
                   if (prefs.pipEnabled)
                     _settingsTile(
@@ -5636,11 +5421,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                         .map((o) => PlayerChoice(o, '$o%'))
                         .toList(),
                     _danmakuOpacity,
-                    (value) => refresh(() {
-                      setState(() => _danmakuOpacity = value);
-                      unawaited(
-                          state.savePref(() => prefs.setDanmakuOpacity(value)));
-                    }),
+                    (value) => refresh(() => _setDanmakuOpacity(value)),
                   ),
                   _pickerTile<double>(
                     '彈幕顯示區域',
@@ -5650,11 +5431,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                         .label,
                     kDanmakuAreas,
                     _danmakuArea,
-                    (value) => refresh(() {
-                      setState(() => _danmakuArea = value);
-                      unawaited(
-                          state.savePref(() => prefs.setDanmakuArea(value)));
-                    }),
+                    (value) => refresh(() => _setDanmakuArea(value)),
                   ),
                   _pickerTile<double>(
                     '彈幕字級',
@@ -5664,11 +5441,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                         .label,
                     kDanmakuScales,
                     _danmakuScale,
-                    (value) => refresh(() {
-                      setState(() => _danmakuScale = value);
-                      unawaited(
-                          state.savePref(() => prefs.setDanmakuScale(value)));
-                    }),
+                    (value) => refresh(() => _setDanmakuScale(value)),
                   ),
                   _pickerTile<double>(
                     '彈幕速度',
@@ -5678,11 +5451,7 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                         .label,
                     kDanmakuSpeeds,
                     _danmakuSpeed,
-                    (value) => refresh(() {
-                      setState(() => _danmakuSpeed = value);
-                      unawaited(
-                          state.savePref(() => prefs.setDanmakuSpeed(value)));
-                    }),
+                    (value) => refresh(() => _setDanmakuSpeed(value)),
                   ),
                   if (_fullscreen)
                     _pickerTile<String>(
@@ -5709,42 +5478,32 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                   _settingsSwitch(
                     title: '自動播放下一集',
                     value: _autoNext,
+                    onChanged: (value) => refresh(() => _setAutoNext(value)),
+                  ),
+                  _settingsSwitch(
+                    title: '上下滑動調整亮度與音量',
+                    subtitle: const Text('左側調整亮度，右側調整音量。手機預設關閉，平板預設開啟。'),
+                    value: prefs.playerLevelGestures(
+                        isTablet: Device.isTablet(context)),
                     onChanged: (value) => refresh(() {
-                      setState(() => _autoNext = value);
-                      _nextTimer?.cancel();
-                      final next = _nextOffer;
-                      if (value && next != null) {
-                        _offerNext(next, fromEnding: _nextFromEnding);
-                      }
-                      unawaited(state.savePref(() => prefs.setAutoNext(value)));
+                      setState(() {
+                        _dragSide = '';
+                        _hud = '';
+                      });
+                      unawaited(state
+                          .savePref(() => prefs.setPlayerLevelGestures(value)));
                     }),
                   ),
-                  if (!Device.tv)
-                    _settingsSwitch(
-                      title: '上下滑動調整亮度與音量',
-                      subtitle: const Text('左側調整亮度，右側調整音量。手機預設關閉，平板預設開啟。'),
-                      value: prefs.playerLevelGestures(
-                          isTablet: Device.isTablet(context)),
-                      onChanged: (value) => refresh(() {
-                        setState(() {
-                          _dragSide = '';
-                          _hud = '';
-                        });
-                        unawaited(state.savePref(
-                            () => prefs.setPlayerLevelGestures(value)));
-                      }),
-                    ),
-                  if (!Device.tv)
-                    _settingsSwitch(
-                      title: '輕點進度條跳轉',
-                      subtitle: const Text('開啟後點進度條上的位置會直接跳過去。預設關閉，只能拖曳調整。'),
-                      value: prefs.playerTapSeek,
-                      onChanged: (value) => refresh(() {
-                        setState(() {});
-                        unawaited(state
-                            .savePref(() => prefs.setPlayerTapSeek(value)));
-                      }),
-                    ),
+                  _settingsSwitch(
+                    title: '輕點進度條跳轉',
+                    subtitle: const Text('開啟後點進度條上的位置會直接跳過去。預設關閉，只能拖曳調整。'),
+                    value: prefs.playerTapSeek,
+                    onChanged: (value) => refresh(() {
+                      setState(() {});
+                      unawaited(
+                          state.savePref(() => prefs.setPlayerTapSeek(value)));
+                    }),
+                  ),
                   _settingsTile(
                     title: '手勢說明',
                     trailing: const Icon(Icons.chevron_right_rounded, size: 20),
@@ -5757,17 +5516,11 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
                 ],
               ),
             ),
-          ));
+          );
         },
       ),
     ).whenComplete(() {
-      if (!mounted) return;
-      if (_settingsOpen) {
-        setState(() => _settingsOpen = false);
-        if (ModalRoute.of(context)?.isCurrent ?? false) _focusPlay();
-      } else {
-        _armIdle();
-      }
+      if (mounted) _armIdle();
     });
   }
 
@@ -5778,11 +5531,9 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     T current,
     void Function(T value) onPick, {
     String note = '',
-    bool autofocus = false,
   }) {
     return _settingsTile(
       title: title,
-      autofocus: autofocus,
       subtitle: note.isEmpty ? value : '$value · $note',
       trailing: const Icon(Icons.chevron_right_rounded, size: 20),
       onTap: () async {
@@ -5793,72 +5544,46 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
   }
 
   Future<T?> _choosePlayerOption<T>(
-          String title, List<PlayerChoice<T>> choices, T current,
-          {List<PlayerChoice<T>> Function()? refreshedChoices}) =>
+          String title, List<PlayerChoice<T>> choices, T current) =>
       showModalBottomSheet<T>(
         context: context,
-        requestFocus: true,
-        sheetAnimationStyle: Device.tv ? AnimationStyle.noAnimation : null,
-        builder: (sheetContext) {
-          Widget options(List<PlayerChoice<T>> choices) => TvSettingsList(
-                child: SafeArea(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _SheetTitle(title),
-                        for (final choice in choices)
-                          _settingsTile(
-                            focusLabel:
-                                '$title-${choice.value is SeriesEpisode ? (choice.value as SeriesEpisode).videoSn : choice.value}',
-                            autofocus: choice.value == current ||
-                                (!choices.any((c) => c.value == current) &&
-                                    choice == choices.first),
-                            title: choice.label,
-                            trailing: choice.value == current
-                                ? const Icon(Icons.check_rounded,
-                                    size: 18, color: AgpColors.accent)
-                                : null,
-                            onTap: () =>
-                                Navigator.of(sheetContext).pop(choice.value),
-                          ),
-                        const SizedBox(height: 8),
-                      ],
-                    ),
+        builder: (sheetContext) => SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _SheetTitle(title),
+                for (final choice in choices)
+                  _settingsTile(
+                    title: choice.label,
+                    trailing: choice.value == current
+                        ? const Icon(Icons.check_rounded,
+                            size: 18, color: AgpColors.accent)
+                        : null,
+                    onTap: () => Navigator.of(sheetContext).pop(choice.value),
                   ),
-                ),
-              );
-          return refreshedChoices == null
-              ? options(choices)
-              : ValueListenableBuilder<List<int>>(
-                  valueListenable: _qualities,
-                  builder: (context, value, child) =>
-                      options(refreshedChoices()));
-        },
+                const SizedBox(height: 8),
+              ],
+            ),
+          ),
+        ),
       );
 
   Widget _settingsTile({
     required String title,
     required VoidCallback onTap,
     String? subtitle,
-    String? focusLabel,
     Widget? leading,
     Widget? trailing,
-    bool autofocus = false,
   }) =>
-      TvSettingsTile(
-        key: ValueKey(focusLabel ?? title),
-        label: focusLabel ?? title,
-        autofocus: autofocus,
-        onActivate: onTap,
-        child: ListTile(
-          dense: true,
-          title: Text(title),
-          subtitle: subtitle == null ? null : Text(subtitle),
-          leading: leading,
-          trailing: trailing,
-          onTap: onTap,
-        ),
+      ListTile(
+        key: ValueKey(title),
+        dense: true,
+        title: Text(title),
+        subtitle: subtitle == null ? null : Text(subtitle),
+        leading: leading,
+        trailing: trailing,
+        onTap: onTap,
       );
 
   Widget _settingsSwitch({
@@ -5867,17 +5592,13 @@ class _WatchPageState extends State<WatchPage> with WidgetsBindingObserver {
     required ValueChanged<bool> onChanged,
     Widget? subtitle,
   }) =>
-      TvSettingsTile(
+      SwitchListTile(
         key: ValueKey(title),
-        label: title,
-        onActivate: () => onChanged(!value),
-        child: SwitchListTile(
-          dense: true,
-          title: Text(title),
-          subtitle: subtitle,
-          value: value,
-          onChanged: onChanged,
-        ),
+        dense: true,
+        title: Text(title),
+        subtitle: subtitle,
+        value: value,
+        onChanged: onChanged,
       );
 
   void _openGestureSheet() {

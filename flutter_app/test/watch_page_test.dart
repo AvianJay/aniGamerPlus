@@ -23,7 +23,7 @@ import 'package:agp_mobile/src/state/tv_remote_host.dart';
 import 'package:agp_mobile/src/state/tv_remote_protocol.dart';
 import 'package:agp_mobile/src/util/device.dart';
 import 'package:agp_mobile/src/util/remote_keys.dart';
-import 'package:agp_mobile/src/widgets/tv_settings_list.dart';
+import 'package:agp_mobile/src/tv/tv_player_widgets.dart';
 import 'package:agp_mobile/src/widgets/intro_skip_prompt.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -288,6 +288,9 @@ void main() {
     await originalPreferences!.remove('agp-player-level-gestures');
     await originalPreferences!.remove('agp-player-tap-seek');
     state = await AppState.boot();
+    // 同一個 SharedPreferences 也留著上一個測試存下來的劇集表 (agp-cache-*):
+    // 不清掉的話, 這一個測試有幾集、能不能按下一集, 要看前面跑過誰.
+    await state.prefs.clearCache();
     state.offline = true;
     state.downloads.concurrency = 0;
     await state.prefs.setDownloadAutoDeleteWatched(false);
@@ -332,6 +335,21 @@ void main() {
     slider.onChanged!(target);
     slider.onChangeEnd!(target);
   }
+
+  /// 電視沒有那條 Slider. 直接指定位置走的是進度條的 onSeek (滑鼠點在軌道上
+  /// 那條路); 控制列收著的話先叫出來.
+  Future<void> tvSeek(WidgetTester tester, double target) async {
+    final bar = find.byKey(const ValueKey('tv-seek-bar'));
+    if (bar.evaluate().isEmpty) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+    }
+    tester.widget<TvSeekBar>(bar).onSeek!(target);
+  }
+
+  double tvPosition(WidgetTester tester) => tester
+      .widget<TvSeekBar>(find.byKey(const ValueKey('tv-seek-bar')))
+      .position;
 
   Future<List<File>> seedDownload(WidgetTester tester, String sn) async {
     // 使用短片，這些檔案生命週期測試不需要載入外部片頭資料。
@@ -677,7 +695,7 @@ void main() {
       tester,
       () => player.playing && find.byType(DanmakuOverlay).evaluate().isNotEmpty,
     );
-    seek(tester, 303);
+    await tvSeek(tester, 303);
     await tester.pump(const Duration(milliseconds: 350));
     expect(player.actual, const Duration(seconds: 303));
     expect(player.playing, isTrue);
@@ -688,14 +706,15 @@ void main() {
     );
     player.actual = const Duration(seconds: 306);
     await tester.pump(const Duration(milliseconds: 350));
-    expect(find.text('05:06 / 24:00'), findsOneWidget);
-    // 取消過的片頭倒回後還要能再次操作.
-    tester
-        .widget<OutlinedButton>(find.byKey(const ValueKey('cancel-intro')))
-        .onPressed!();
+    expect(tvPosition(tester), closeTo(306, 0.5));
+    expect(find.text('05:06'), findsOneWidget);
+    expect(find.text('24:00'), findsOneWidget);
+    // 取消過的片頭倒回後還要能再次操作. 電視上取消就是返回鍵.
+    await tester.binding.handlePopRoute();
     await tester.pump();
     expect(find.byKey(const ValueKey('skip-intro')), findsNothing);
-    seek(tester, 303);
+    expect(find.byType(WatchPage), findsOneWidget);
+    await tvSeek(tester, 303);
     await tester.pump(const Duration(milliseconds: 350));
     expect(find.byKey(const ValueKey('skip-intro')), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
@@ -1092,9 +1111,14 @@ void main() {
               find.byKey(const ValueKey('skip-intro')).evaluate().isNotEmpty &&
               player.playing);
       await tester.pump();
-      final button =
-          tester.widget<FilledButton>(find.byKey(const ValueKey('skip-intro')));
-      expect(button.focusNode!.hasFocus, isTrue);
+      // 卡片不拿焦點: 確認鍵就是接受, 上面也是這樣寫的
+      expect(
+          tester
+              .widget<TvOfferCard>(
+                  find.byKey(const ValueKey('intro-countdown')))
+              .armed,
+          isTrue);
+      expect(FocusManager.instance.primaryFocus!.debugLabel, 'player-surface');
       if (phone) {
         RemoteKeys.press(RemoteKey.ok);
       } else {
@@ -1110,21 +1134,40 @@ void main() {
   }
 
   testWidgets(
-      'intro countdown can focus pause and stops under playback settings',
+      'intro countdown leaves the TV keys alone and stops under the side panel',
       (tester) async {
     Device.tv = true;
     addTearDown(() => Device.tv = false);
-    await seedIntro(tester);
-    await open(tester, size: const Size(1280, 720));
+    // 從片頭中段進來: 倒退十秒還在提示的範圍裡 (片頭前六秒 ~ 片尾前五秒)
+    await seedIntro(tester, at: 170);
+    await open(tester, size: const Size(960, 540));
     await settleIo(
         tester,
         () =>
             find.byKey(const ValueKey('skip-intro')).evaluate().isNotEmpty &&
             player.playing);
     await tester.pump();
+    TvOfferCard card() => tester
+        .widget<TvOfferCard>(find.byKey(const ValueKey('intro-countdown')));
+    bool onPlay() => tester
+        .widget<TvActionButton>(find.byKey(const ValueKey('tv-action-play')))
+        .focused;
+    // 卡片跳出來的時候左右照樣是跳轉, 不會被它搶去在兩顆按鈕之間移動
+    final seeks = player.seeks.length;
+    RemoteKeys.press(RemoteKey.left);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(player.seeks, hasLength(seeks + 1));
+    player.actual = player.seeks.last;
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.byKey(const ValueKey('skip-intro')), findsOneWidget);
+
+    // 游標移到底下那排按鈕: 確認鍵是按那顆鈕, 不是接受卡片
+    RemoteKeys.press(RemoteKey.up);
+    await tester.pump();
     RemoteKeys.press(RemoteKey.down);
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus!.debugLabel, 'player-play');
+    expect(onPlay(), isTrue);
+    expect(card().armed, isFalse);
     RemoteKeys.press(RemoteKey.ok);
     await tester.pump();
     expect(player.playing, isFalse);
@@ -1134,14 +1177,20 @@ void main() {
         player.seeks.where((seek) => seek.inMilliseconds == 250776), isEmpty);
     RemoteKeys.press(RemoteKey.playPause);
     await tester.pump();
-    await tester.tap(find.byTooltip('設定'));
+
+    // 右側面板蓋住卡片的時候倒數停住
+    await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu,
+        platform: 'android');
     await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('播放設定'), findsOneWidget);
     await tester.pump(const Duration(seconds: 10));
     expect(
         player.seeks.where((seek) => seek.inMilliseconds == 250776), isEmpty);
     await tester.binding.handlePopRoute();
     await tester.pump(const Duration(milliseconds: 350));
-    player.actual += const Duration(seconds: 9);
+    expect(find.text('播放設定'), findsNothing);
+    // 倒數是從進來那一秒 (170) 算九秒, 倒退過所以還要走二十秒才到
+    player.actual += const Duration(seconds: 20);
     await tester.pump(const Duration(milliseconds: 350));
     player.actual = const Duration(milliseconds: 250776);
     await tester.pump(const Duration(milliseconds: 350));
@@ -1161,7 +1210,7 @@ void main() {
             find.byType(IntroSkipPrompt).evaluate().isNotEmpty &&
             player.playing);
     await tester.pump(const Duration(seconds: 5));
-    expect(find.byTooltip('暫停'), findsNothing);
+    expect(find.byKey(const ValueKey('tv-hud')), findsNothing);
     player.actual = const Duration(seconds: 162);
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pump();
@@ -2508,12 +2557,111 @@ void main() {
     setUp(() => Device.tv = true);
     tearDown(() => Device.tv = false);
 
+    // 電視不管實際解析度是多少, 邏輯尺寸幾乎都是這個
+    const tvSize = Size(960, 540);
+    final hud = find.byKey(const ValueKey('tv-hud'));
+    final panel = find.byKey(const ValueKey('tv-panel'));
+    final seekBar = find.byKey(const ValueKey('tv-seek-bar'));
+    final bubble = find.byKey(const ValueKey('tv-seek-bubble'));
+    Finder action(String name) => find.byKey(ValueKey('tv-action-$name'));
+
+    bool onSeekBar(WidgetTester tester) =>
+        tester.widget<TvSeekBar>(seekBar).focused;
+    bool onAction(WidgetTester tester, String name) =>
+        tester.widget<TvActionButton>(action(name)).focused;
+    String? focusedRow(WidgetTester tester) {
+      final rows = tester
+          .widgetList<TvPanelRow>(find.byType(TvPanelRow))
+          .where((row) => row.focused);
+      return rows.isEmpty ? null : rows.single.label;
+    }
+
+    TvPanelRow row(WidgetTester tester, String label) => tester.widget(
+        find.byWidgetPredicate((w) => w is TvPanelRow && w.label == label));
+    String? focusedEpisode(WidgetTester tester) {
+      final tiles = tester
+          .widgetList<TvEpisodeTile>(find.byType(TvEpisodeTile))
+          .where((tile) => tile.focused);
+      return tiles.isEmpty ? null : tiles.single.label;
+    }
+
+    final remoteKeys = {
+      LogicalKeyboardKey.arrowUp: RemoteKey.up,
+      LogicalKeyboardKey.arrowDown: RemoteKey.down,
+      LogicalKeyboardKey.arrowLeft: RemoteKey.left,
+      LogicalKeyboardKey.arrowRight: RemoteKey.right,
+      LogicalKeyboardKey.select: RemoteKey.ok,
+    };
+
+    /// 按一下. [phone] = 從手機遙控送進來的那條路, 兩邊要一模一樣
+    Future<void> press(WidgetTester tester, LogicalKeyboardKey key,
+        {bool phone = false}) async {
+      if (phone) {
+        expect(RemoteKeys.press(remoteKeys[key]!), isTrue);
+      } else {
+        await tester.sendKeyEvent(key, platform: 'android');
+      }
+      await tester.pump();
+    }
+
+    Future<void> back(WidgetTester tester) async {
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+    }
+
+    /// 從進度條往下、再往右走到某一顆鍵上
+    Future<void> moveTo(WidgetTester tester, String name,
+        {bool phone = false}) async {
+      if (onSeekBar(tester)) {
+        await press(tester, LogicalKeyboardKey.arrowDown, phone: phone);
+      }
+      for (var i = 0; i < 8 && !onAction(tester, name); i++) {
+        await press(tester, LogicalKeyboardKey.arrowRight, phone: phone);
+      }
+      expect(onAction(tester, name), isTrue);
+    }
+
+    void seedEpisodes() {
+      state.client.seedSeriesJson('1', {
+        'videoSn': '1',
+        'title': '測試動畫',
+        'groups': [
+          {
+            'name': '本篇',
+            'episodes': [
+              for (var i = 1; i <= 7; i++)
+                {'videoSn': '$i', 'episode': '$i', 'local': true}
+            ]
+          },
+          {
+            'name': '特別篇',
+            'episodes': [
+              {'videoSn': '90', 'episode': 'SP', 'local': false}
+            ]
+          }
+        ]
+      });
+    }
+
+    Future<void> capture(WidgetTester tester, String name) async {
+      if (Platform.environment['AGP_TV_CAPTURE'] != '1') return;
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(const ValueKey('capture')));
+      await tester.runAsync(() async {
+        final image = await boundary.toImage(pixelRatio: 2);
+        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+        await File('../.agpwork/tv-$name.png')
+            .writeAsBytes(bytes!.buffer.asUint8List());
+        image.dispose();
+      });
+    }
+
     for (final offline in [false, true]) {
       testWidgets('電視不用 PlatformView 合成影片 (offline=$offline)', (tester) async {
         expect(state.prefs.pipEnabled, isTrue,
             reason: '重現預設開啟 PiP 時舊電視走到昂貴合成路徑');
         if (offline) await seedDownload(tester, '1');
-        await open(tester);
+        await open(tester, size: tvSize);
         expect(player.sources, isNotEmpty);
         expect(player.sources.last.dataSource.sourceType,
             offline ? DataSourceType.file : DataSourceType.network);
@@ -2527,7 +2675,7 @@ void main() {
         final ass = await File('../tests/fixtures/sample.ass').readAsString();
         await state.downloads.writeCachedDanmaku('1', ass);
       });
-      await open(tester);
+      await open(tester, size: tvSize);
       for (var i = 0;
           i < 10 && find.byType(DanmakuOverlay).evaluate().isEmpty;
           i++) {
@@ -2548,7 +2696,7 @@ void main() {
           await File('../tests/fixtures/sample.ass').readAsString(),
         );
       });
-      await open(tester);
+      await open(tester, size: tvSize);
       await settleIo(
         tester,
         () => find.byType(DanmakuOverlay).evaluate().isNotEmpty,
@@ -2579,7 +2727,7 @@ void main() {
     });
 
     testWidgets('電視短暫停不重開, 長背景暫停續播會更新解碼器', (tester) async {
-      await open(tester);
+      await open(tester, size: tvSize);
       await tester.sendKeyEvent(LogicalKeyboardKey.mediaPause);
       await tester.pump(const Duration(seconds: 2));
       await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlay);
@@ -2606,14 +2754,14 @@ void main() {
     });
 
     testWidgets('native 接受跳轉卻留在舊位置時只重開一次, 不鎖住時鐘', (tester) async {
-      await open(tester);
+      await open(tester, size: tvSize);
       player.seekWaitsForPlay = true;
       player.stallFirstPlayerSeek = true;
-      seek(tester, 300);
+      await tvSeek(tester, 300);
       for (var i = 0; i < 55 && player.creations == 1; i++) {
         await tester.pump(const Duration(milliseconds: 100));
         expect(
-          tester.widget<Slider>(find.byType(Slider)).value,
+          tvPosition(tester),
           300,
           reason: '等待和重建期間不接受舊的 20 秒回報',
         );
@@ -2622,21 +2770,23 @@ void main() {
       expect(player.actual, const Duration(seconds: 300));
       player.actual = const Duration(seconds: 302);
       await tester.pump(const Duration(milliseconds: 350));
-      expect(find.text('05:02 / 10:00'), findsOneWidget);
+      expect(tvPosition(tester), closeTo(302, 0.5));
+      expect(find.text('05:02'), findsOneWidget);
+      expect(find.text('10:00'), findsOneWidget);
       expect(player.creations, 2);
       await tester.pumpWidget(const SizedBox());
     });
 
     testWidgets('長暫停後先跳轉再播放, 重建保留新目標而非 native 舊位置',
         (tester) async {
-      await open(tester);
+      await open(tester, size: tvSize);
       player.seekWaitsForPlay = true;
       await tester.sendKeyEvent(LogicalKeyboardKey.mediaPause);
       await tester.pump(kTvPauseRefreshAfter + const Duration(seconds: 1));
-      seek(tester, 300);
+      await tvSeek(tester, 300);
       await tester.pump(const Duration(milliseconds: 350));
       expect(player.actual, const Duration(seconds: 20));
-      expect(find.text('05:00 / 10:00'), findsOneWidget);
+      expect(find.text('05:00'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlay);
       await settleIo(tester, () => player.creations == 2 && player.playing);
       expect(player.actual, const Duration(seconds: 300));
@@ -2651,7 +2801,7 @@ void main() {
           await File('../tests/fixtures/sample.ass').readAsString(),
         );
       });
-      await open(tester);
+      await open(tester, size: tvSize);
       await settleIo(
         tester,
         () => find.byType(DanmakuOverlay).evaluate().isNotEmpty,
@@ -2669,380 +2819,608 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    String? focused() => FocusManager.instance.primaryFocus?.debugLabel;
+    for (final phone in [false, true]) {
+      testWidgets('左右永遠是跳轉, OK 永遠是播放 / 暫停, 不必先移到哪顆鍵上 (phone=$phone)',
+          (tester) async {
+        await open(tester, size: tvSize);
+        expect(find.byType(Slider), findsNothing, reason: '電視不用手機那條 Slider');
+        // 電視沒有「離開全螢幕」可言, 也沒有手機才有的子母畫面
+        expect(find.byTooltip('全螢幕'), findsNothing);
+        expect(find.byTooltip('子母畫面'), findsNothing);
+        expect(hud, findsOneWidget);
+        expect(onSeekBar(tester), isTrue);
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'player-surface');
+        expect(player.playing, true);
+
+        await press(tester, LogicalKeyboardKey.arrowRight, phone: phone);
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(player.seeks, hasLength(1));
+        expect(player.seeks.single.inSeconds, inInclusiveRange(28, 33));
+        // 原生播放器跟上了, 跳轉才算結束
+        player.actual = player.seeks.single;
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(player.playing, true);
+
+        await press(tester, LogicalKeyboardKey.select, phone: phone);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(player.playing, false);
+        expect(hud, findsOneWidget);
+        expect(onSeekBar(tester), isTrue, reason: '暫停之後游標沒有被搬走');
+
+        await press(tester, LogicalKeyboardKey.arrowLeft, phone: phone);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(player.seeks, hasLength(2), reason: '暫停著左右一樣是跳轉');
+        expect(player.playing, false);
+
+        // 遙控器上的播放鍵不管游標在哪都算
+        await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlayPause,
+            platform: 'android');
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(player.playing, true);
+        player.actual = player.seeks.last;
+        await tester.pump(const Duration(milliseconds: 300));
+
+        // 控制列自己收起來之後按鍵還是同一套, 只是只露出進度條
+        await tester.pump(kControlsIdle + const Duration(seconds: 1));
+        expect(hud, findsNothing);
+        expect(seekBar, findsNothing);
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'player-surface');
+        await press(tester, LogicalKeyboardKey.arrowLeft, phone: phone);
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(player.seeks, hasLength(3));
+        expect(hud, findsNothing, reason: '收著的時候跳轉不把整排控制列叫出來');
+        expect(seekBar, findsOneWidget);
+        player.actual = player.seeks.last;
+        await tester.pump(const Duration(seconds: 3));
+        expect(seekBar, findsNothing, reason: '跳完進度條自己收掉');
+
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 1));
+      });
+    }
+
+    testWidgets('往下到那排按鈕: 左右在按鈕之間走不會跳轉, 沒得按的跳過, 往上回進度條', (tester) async {
+      final danmaku = state.prefs.danmakuOn;
+      await open(tester, size: tvSize);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expect(onSeekBar(tester), isFalse);
+      expect(onAction(tester, 'play'), isTrue);
+      // 只有一集: 上一集 / 下一集 / 選集都沒得按, 游標直接跳過去
+      expect(tester.widget<TvActionButton>(action('previous')).enabled, isFalse);
+      expect(tester.widget<TvActionButton>(action('next')).enabled, isFalse);
+      expect(tester.widget<TvActionButton>(action('episodes')).enabled, isFalse);
+      await press(tester, LogicalKeyboardKey.arrowLeft);
+      expect(onAction(tester, 'play'), isTrue);
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expect(onAction(tester, 'danmaku'), isTrue);
+      await press(tester, LogicalKeyboardKey.select);
+      expect(state.prefs.danmakuOn, !danmaku);
+      expect(onAction(tester, 'danmaku'), isTrue);
+      for (final name in ['rate', 'quality', 'settings', 'settings']) {
+        await press(tester, LogicalKeyboardKey.arrowRight);
+        expect(onAction(tester, name), isTrue);
+      }
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expect(onAction(tester, 'settings'), isTrue, reason: '最底下了, 不會跑掉');
+      await press(tester, LogicalKeyboardKey.arrowUp);
+      expect(onSeekBar(tester), isTrue);
+      expect(player.seeks, isEmpty);
+      expect(player.playing, isTrue);
+
+      // 回到按鈕列時還在剛剛那顆上; 在播放鍵上按 OK 就是暫停
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expect(onAction(tester, 'settings'), isTrue);
+      for (var i = 0; i < 8 && !onAction(tester, 'play'); i++) {
+        await press(tester, LogicalKeyboardKey.arrowLeft);
+      }
+      await press(tester, LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.playing, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('按住右鍵是拖著走: 影片先不動, 放開才跳一次', (tester) async {
+      await open(tester, size: tvSize);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight,
+          platform: 'android');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.seeks, hasLength(1), reason: '第一下先跳十秒');
+      expect(bubble, findsNothing);
+      for (var i = 0; i < 20; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight,
+            platform: 'android');
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(player.seeks, hasLength(1), reason: '按住的時候不叫原生播放器一格一格跳');
+      expect(bubble, findsOneWidget);
+      final target = tvPosition(tester);
+      expect(target, greaterThan(40));
+      await capture(tester, 'scrub');
+
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight,
+          platform: 'android');
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(player.seeks, hasLength(2));
+      expect(player.seeks.last.inMilliseconds / 1000, closeTo(target, 0.6));
+      expect(bubble, findsNothing);
+      expect(player.playing, isTrue);
+      player.actual = player.seeks.last;
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('有些遙控器不送「放開」: 停手一下子就當作放開了', (tester) async {
+      await open(tester, size: tvSize);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft,
+          platform: 'android');
+      for (var i = 0; i < 5; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowLeft,
+            platform: 'android');
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(player.seeks, hasLength(1));
+      await tester.pump(const Duration(milliseconds: 800));
+      expect(player.seeks, hasLength(2));
+      expect(player.seeks.last.inSeconds, lessThan(10));
+      expect(bubble, findsNothing);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft,
+          platform: 'android');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.seeks, hasLength(2), reason: '晚到的放開不會再跳一次');
+      player.actual = player.seeks.last;
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('拖到一半按返回: 取消, 不跳也不離開播放頁', (tester) async {
+      await open(tester, size: tvSize);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight,
+          platform: 'android');
+      for (var i = 0; i < 5; i++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight,
+            platform: 'android');
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(bubble, findsOneWidget);
+      await back(tester);
+      expect(bubble, findsNothing);
+      expect(find.byType(WatchPage), findsOneWidget);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight,
+          platform: 'android');
+      await tester.pump(const Duration(seconds: 1));
+      expect(player.seeks, hasLength(1), reason: '只有一開始點的那十秒');
+      player.actual = player.seeks.last;
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
 
     for (final phone in [false, true]) {
-      testWidgets(
-          'repeated Up reaches quality and episode selection (phone=$phone)',
+      testWidgets('播放設定在右側面板: 進子選單選速度, 一層一層退回來 (phone=$phone)',
           (tester) async {
-        state.client.seedSeriesJson('1', {
-          'videoSn': '1',
-          'title': '測試動畫',
-          'groups': [
-            {
-              'name': '',
-              'episodes': [
-                {'videoSn': '1', 'episode': '1', 'local': true},
-                {'videoSn': '2', 'episode': '2', 'local': true}
-              ]
-            }
-          ]
-        });
-        await open(tester, size: const Size(1280, 720));
-        Future<void> press(RemoteKey key) async {
-          if (phone) {
-            RemoteKeys.press(key);
-          } else {
-            final logical = {
-              RemoteKey.up: LogicalKeyboardKey.arrowUp,
-              RemoteKey.down: LogicalKeyboardKey.arrowDown,
-              RemoteKey.left: LogicalKeyboardKey.arrowLeft,
-              RemoteKey.right: LogicalKeyboardKey.arrowRight,
-              RemoteKey.ok: LogicalKeyboardKey.select
-            }[key]!;
-            await tester.sendKeyEvent(logical, platform: 'android');
-          }
+        await state.prefs.setRate(1);
+        await open(tester, size: tvSize);
+        await moveTo(tester, 'settings', phone: phone);
+        await press(tester, LogicalKeyboardKey.select, phone: phone);
+        expect(panel, findsOneWidget);
+        expect(find.text('播放設定'), findsOneWidget);
+        expect(hud, findsNothing, reason: '面板開著時底下的控制列先收掉, 也不再跟著時鐘重畫');
+        expect(find.byType(BottomSheet), findsNothing, reason: '不是手機那種底部選單');
+        expect(tester.getRect(panel).left, greaterThan(tvSize.width / 2),
+            reason: '左邊那一大半還看得到影片');
+        expect(focusedRow(tester), '播放速度');
+        expect(row(tester, '播放速度').value, '正常');
+
+        await press(tester, LogicalKeyboardKey.select, phone: phone);
+        expect(find.text('播放設定'), findsNothing);
+        expect(focusedRow(tester), '正常', reason: '子選單一進來就停在現在用的那個');
+        await back(tester);
+        expect(focusedRow(tester), '播放速度');
+
+        // 往右也是進下一層
+        await press(tester, LogicalKeyboardKey.arrowRight, phone: phone);
+        expect(focusedRow(tester), '正常');
+        await press(tester, LogicalKeyboardKey.arrowDown, phone: phone);
+        expect(focusedRow(tester), '1.25×');
+        await press(tester, LogicalKeyboardKey.select, phone: phone);
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(player.speed, 1.25);
+        expect(focusedRow(tester), '播放速度', reason: '選完回上一層, 還在原來那一列');
+        expect(row(tester, '播放速度').value, '1.25×');
+
+        // 往左 = 回上一層; 已經是最外面那一層就是收掉
+        await press(tester, LogicalKeyboardKey.arrowLeft, phone: phone);
+        expect(panel, findsNothing);
+        expect(hud, findsOneWidget);
+        expect(onAction(tester, 'settings'), isTrue, reason: '回到打開它的那顆鍵上');
+        expect(player.seeks, isEmpty);
+        expect(player.playing, isTrue);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('設定每一列都捲得進畫面, 開關就地切換, 放著不動面板也不會自己收', (tester) async {
+      await state.prefs.setRate(1);
+      await open(tester, size: tvSize);
+      await moveTo(tester, 'settings');
+      await press(tester, LogicalKeyboardKey.select);
+      const labels = [
+        '播放速度',
+        '畫質',
+        '彈幕',
+        '彈幕透明度',
+        '彈幕顯示區域',
+        '彈幕字級',
+        '彈幕速度',
+        '跳過片頭',
+        '畫面比例',
+        '自動播放下一集',
+        '加入收藏',
+        '重新載入這一集',
+      ];
+      // 手機才有的東西不該出現在電視上
+      for (final gone in ['開啟子母畫面', '畫面亮度', '手勢說明', '輕點進度條跳轉']) {
+        expect(find.text(gone), findsNothing);
+      }
+      await press(tester, LogicalKeyboardKey.arrowUp);
+      expect(focusedRow(tester), labels.first, reason: '最上面了, 不會跑出面板');
+      for (var i = 0; i < labels.length; i++) {
+        final label = labels[i];
+        expect(focusedRow(tester), label);
+        final rect = tester.getRect(
+            find.byWidgetPredicate((w) => w is TvPanelRow && w.focused));
+        expect(rect.top, greaterThanOrEqualTo(TvLayout.safeY));
+        expect(rect.bottom, lessThanOrEqualTo(tvSize.height - TvLayout.safeY),
+            reason: '$label 應捲進畫面, 而且不貼著電視會裁掉的邊');
+        // 清單中段的游標在面板中間: 上下都還看得到別的列
+        if (i >= 4 && i <= 7) {
+          expect(rect.center.dy, closeTo(tvSize.height / 2 + 12, 40),
+              reason: '$label 應該在面板中間');
+        }
+        if (label == '彈幕' || label == '自動播放下一集') {
+          final before =
+              label == '彈幕' ? state.prefs.danmakuOn : state.prefs.autoNext;
+          expect(row(tester, label).toggle, before);
+          await press(tester, LogicalKeyboardKey.select);
+          expect(label == '彈幕' ? state.prefs.danmakuOn : state.prefs.autoNext,
+              !before);
+          expect(row(tester, label).toggle, !before);
+          expect(focusedRow(tester), label, reason: '切換開關不會把游標弄丟');
+          // 往右不是「選取」: 不會不小心又切回去
+          await press(tester, LogicalKeyboardKey.arrowRight);
+          expect(row(tester, label).toggle, !before);
+        } else if (row(tester, label).chevron) {
+          await press(tester, LogicalKeyboardKey.select);
+          expect(find.text(label), findsOneWidget, reason: '標題換成這一頁的名字');
+          expect(row(tester, focusedRow(tester)!).checked, isTrue,
+              reason: '每一層都直接停在目前的值上');
+          await press(tester, LogicalKeyboardKey.select);
           await tester.pump(const Duration(milliseconds: 100));
+          expect(focusedRow(tester), label, reason: '回上一層時清單還停在原來那一列');
+          expect(
+              tester
+                  .getRect(find.byWidgetPredicate(
+                      (w) => w is TvPanelRow && w.focused))
+                  .center
+                  .dy,
+              closeTo(rect.center.dy, 0.5),
+              reason: '進出子選單清單不該跳動');
+        }
+        await tester.pump(kControlsIdle + const Duration(seconds: 1));
+        expect(panel, findsOneWidget);
+        expect(focusedRow(tester), label);
+        await press(tester, LogicalKeyboardKey.arrowDown);
+      }
+      expect(focusedRow(tester), labels.last, reason: '最底下了, 不會跑出面板');
+      await capture(tester, 'settings-end');
+      for (var i = labels.length - 2; i >= 0; i--) {
+        await press(tester, LogicalKeyboardKey.arrowUp);
+        expect(focusedRow(tester), labels[i]);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(panel, findsNothing);
+      expect(onAction(tester, 'settings'), isTrue);
+      expect(player.seeks, isEmpty);
+      expect(player.playing, isTrue);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('速度跟畫質各有一顆鍵, 直接開到那一頁, 選完就收', (tester) async {
+      await state.prefs.setRate(1);
+      await open(tester, size: tvSize);
+      await moveTo(tester, 'rate');
+      expect(tester.widget<TvActionButton>(action('rate')).label, '1.0×');
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.text('播放速度'), findsOneWidget);
+      expect(focusedRow(tester), '正常');
+      await press(tester, LogicalKeyboardKey.arrowUp);
+      expect(focusedRow(tester), '0.75×');
+      await press(tester, LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.speed, 0.75);
+      expect(panel, findsNothing);
+      expect(onAction(tester, 'rate'), isTrue);
+      expect(tester.widget<TvActionButton>(action('rate')).label, '0.75×');
+
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expect(onAction(tester, 'quality'), isTrue);
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.text('畫質'), findsOneWidget);
+      expect(focusedRow(tester), startsWith('1080P'));
+      expect(find.text('離線中，只能播這台裝置裡的那一份'), findsOneWidget);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expect(focusedRow(tester), startsWith('1080P'), reason: '那一行只是說明, 游標不會停上去');
+      await back(tester);
+      expect(panel, findsNothing);
+      expect(onAction(tester, 'quality'), isTrue);
+      expect(player.creations, 1);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('遙控器的選單鍵直接開設定, 面板開著時播放鍵照樣有用', (tester) async {
+      await open(tester, size: tvSize);
+      await tester.pump(kControlsIdle + const Duration(seconds: 1));
+      expect(hud, findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu,
+          platform: 'android');
+      await tester.pump();
+      expect(find.text('播放設定'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlayPause,
+          platform: 'android');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.playing, isFalse);
+      expect(panel, findsOneWidget);
+      await back(tester);
+      expect(panel, findsNothing);
+      expect(hud, findsOneWidget);
+      expect(find.byType(WatchPage), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final phone in [false, true]) {
+      testWidgets('選集是一格一格的集數: 方向鍵在格子裡走, OK 換集 (phone=$phone)',
+          (tester) async {
+        seedEpisodes();
+        await open(tester, size: tvSize);
+        await moveTo(tester, 'episodes', phone: phone);
+        await press(tester, LogicalKeyboardKey.select, phone: phone);
+        expect(panel, findsOneWidget);
+        expect(find.text('測試動畫 · 共 8 集'), findsOneWidget);
+        expect(find.text('本篇'), findsOneWidget);
+        expect(find.text('特別篇'), findsOneWidget);
+        expect(focusedEpisode(tester), '1', reason: '一打開就停在正在播的那一集');
+        expect(
+            tester
+                .widget<TvEpisodeTile>(
+                    find.byKey(const ValueKey('tv-episode-1')))
+                .current,
+            isTrue);
+        expect(
+            tester
+                .widget<TvEpisodeTile>(
+                    find.byKey(const ValueKey('tv-episode-90')))
+                .available,
+            isFalse,
+            reason: '還沒下載的畫成空心');
+        if (!phone) await capture(tester, 'episodes');
+
+        Future<void> go(LogicalKeyboardKey key, String expected) async {
+          await press(tester, key, phone: phone);
+          expect(focusedEpisode(tester), expected);
         }
 
-        await press(RemoteKey.up);
-        expect(focused(), 'player-play');
-        await press(RemoteKey.up);
-        expect(focused(), 'player-quality');
-        for (var i = 0; i < 5; i++) {
-          await press(RemoteKey.up);
-        }
-        expect(focused(), 'player-quality');
-        await press(RemoteKey.ok);
-        expect(focused(), startsWith('settings-畫質-'));
-        await press(RemoteKey.up);
-        expect(focused(), startsWith('settings-畫質-'));
-        await tester.binding.handlePopRoute();
-        await tester.pump(const Duration(milliseconds: 100));
-        await tester.pump();
-        expect(focused(), 'player-quality');
-        await press(RemoteKey.right);
-        expect(focused(), 'player-episodes');
-        await press(RemoteKey.ok);
-        expect(focused(), contains('settings-選集-'));
-        await press(RemoteKey.down);
-        expect(find.text('第 2 集'), findsOneWidget);
+        await go(LogicalKeyboardKey.arrowRight, '2');
+        await go(LogicalKeyboardKey.arrowUp, '2');
+        // 一排五格: 1-5 / 6-7, 下一組另起一排
+        await go(LogicalKeyboardKey.arrowDown, '7');
+        await go(LogicalKeyboardKey.arrowRight, '7');
+        await go(LogicalKeyboardKey.arrowDown, 'SP');
+        await go(LogicalKeyboardKey.arrowDown, 'SP');
+        await go(LogicalKeyboardKey.arrowUp, '6');
+        await go(LogicalKeyboardKey.arrowUp, '1');
+        await go(LogicalKeyboardKey.arrowRight, '2');
         expect(player.seeks, isEmpty);
-        await press(RemoteKey.ok);
+        expect(player.creations, 1);
+
+        await press(tester, LogicalKeyboardKey.select, phone: phone);
         await settleIo(tester, () => player.creations == 2);
+        expect(panel, findsNothing);
         // The page changes its internal episode; the source confirms the selection.
         expect(player.sources.last.dataSource.uri, contains('id=2'));
         await tester.pumpWidget(const SizedBox());
       });
     }
 
-    double controlsOpacity(WidgetTester tester) => tester
-        .widget<AnimatedOpacity>(find.byKey(const ValueKey('player-controls')))
-        .opacity;
-
-    Future<void> settingsWithKeys(WidgetTester tester) async {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
-      for (var i = 0; i < 2; i++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-        await tester.pump();
-      }
-      bool settingsFocused() =>
-          FocusManager.instance.primaryFocus?.context
-              ?.findAncestorWidgetOfExactType<IconButton>()
-              ?.tooltip ==
-          '設定';
-      for (var i = 0; i < 6 && !settingsFocused(); i++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-        await tester.pump();
-      }
-      expect(settingsFocused(), isTrue);
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('播放設定'), findsOneWidget);
-    }
-
-    testWidgets('播放設定用方向鍵選速度, 返回子選單後保留原項目', (tester) async {
-      await state.prefs.setRate(1);
-      await open(tester);
-      await settingsWithKeys(tester);
-      expect(focused(), 'settings-播放速度');
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(focused(), 'settings-播放速度-1.0');
-      await tester.binding.handlePopRoute();
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(focused(), 'settings-播放速度');
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      expect(focused(), 'settings-播放速度-1.25');
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(player.speed, 1.25);
-      expect(focused(), 'settings-播放速度');
-      await tester.binding.handlePopRoute();
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.pump();
-      expect(focused(), 'player-play');
-      expect(player.seeks, isEmpty);
-      expect(player.playing, isTrue);
+    testWidgets('選集最左邊那一格再往左 = 收掉面板', (tester) async {
+      seedEpisodes();
+      await open(tester, size: tvSize);
+      await moveTo(tester, 'episodes');
+      await press(tester, LogicalKeyboardKey.select);
+      expect(focusedEpisode(tester), '1');
+      await press(tester, LogicalKeyboardKey.arrowLeft);
+      expect(panel, findsNothing);
+      expect(onAction(tester, 'episodes'), isTrue);
+      expect(player.creations, 1);
+      // 上一集 / 下一集: 第一集沒有上一集
+      expect(tester.widget<TvActionButton>(action('previous')).enabled, isFalse);
+      expect(tester.widget<TvActionButton>(action('next')).enabled, isTrue);
+      await press(tester, LogicalKeyboardKey.arrowLeft);
+      expect(onAction(tester, 'next'), isTrue);
+      await press(tester, LogicalKeyboardKey.select);
+      await settleIo(tester, () => player.creations == 2);
+      expect(player.sources.last.dataSource.uri, contains('id=2'));
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('手機遙控可捲到每項設定、切換開關, 等待後焦點仍在選單', (tester) async {
-      await state.prefs.setRate(1);
-      await open(tester, size: const Size(960, 540));
-      await settingsWithKeys(tester);
-      final items = tester
-          .widgetList<TvSettingsTile>(find.byType(TvSettingsTile))
-          .map((tile) => tile.label)
-          .toList();
-      expect(items, containsAll(['畫質', '彈幕', '彈幕速度', '自動播放下一集']));
-      Future<void> press(RemoteKey key) async {
-        expect(RemoteKeys.press(key), isTrue);
-        await tester.pump();
-        await tester.pump();
-      }
-
-      await press(RemoteKey.up);
-      expect(focused(), 'settings-${items.first}', reason: '上邊界不能離開選單');
-      for (var i = 0; i < items.length; i++) {
-        final label = items[i];
-        expect(focused(), 'settings-$label');
-        final rect = tester.getRect(find.byWidgetPredicate(
-            (widget) => widget is TvSettingsTile && widget.label == label));
-        expect(rect.top, greaterThanOrEqualTo(0));
-        expect(rect.bottom, lessThanOrEqualTo(540), reason: '$label 應捲進畫面');
-        final tile = tester.widget<Material>(find
-            .descendant(
-                of: find.byWidgetPredicate((widget) =>
-                    widget is TvSettingsTile && widget.label == label),
-                matching: find.byType(Material))
-            .first);
-        expect((tile.shape! as RoundedRectangleBorder).side.color,
-            AgpColors.focusRing,
-            reason: '目前項目必須有明顯焦點框');
-        if (label == '彈幕' || label == '自動播放下一集') {
-          final before =
-              label == '彈幕' ? state.prefs.danmakuOn : state.prefs.autoNext;
-          await press(RemoteKey.ok);
-          expect(label == '彈幕' ? state.prefs.danmakuOn : state.prefs.autoNext,
-              !before);
-          expect(focused(), 'settings-$label', reason: '重建開關不能丟失焦點');
-        } else if ([
-          '播放速度',
-          '畫質',
-          '跳過片頭',
-          '彈幕透明度',
-          '彈幕顯示區域',
-          '彈幕字級',
-          '彈幕速度',
-          '畫面比例',
-          '畫面亮度'
-        ].contains(label)) {
-          await press(RemoteKey.ok);
-          expect(focused(), startsWith('settings-$label-'),
-              reason: '每層子選單都必須直接選到目前值');
-          await press(RemoteKey.ok);
-          expect(focused(), 'settings-$label');
-        }
-        await tester.pump(kControlsIdle + const Duration(seconds: 1));
-        expect(focused(), 'settings-$label');
-        await press(RemoteKey.left);
-        await press(RemoteKey.right);
-        expect(focused(), 'settings-$label');
-        await press(RemoteKey.down);
-      }
-      expect(focused(), 'settings-${items.last}', reason: '下邊界不能離開選單');
-      for (var i = items.length - 2; i >= 0; i--) {
-        await press(RemoteKey.up);
-        expect(focused(), 'settings-${items[i]}');
-      }
-      await press(RemoteKey.ok);
-      expect(focused(), 'settings-播放速度-1.0');
-      await press(RemoteKey.down);
-      await press(RemoteKey.ok);
-      expect(player.speed, 1.25);
-      expect(focused(), 'settings-播放速度');
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await tester.pump(const Duration(milliseconds: 300));
-      await tester.pump();
-      expect(focused(), 'player-play');
-      expect(player.seeks, isEmpty);
-      expect(player.playing, isTrue);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-    });
-
-    testWidgets('電視控制列收起後不訂閱時鐘, 按 OK 立即重建並可操作設定', (tester) async {
-      await open(tester);
-      expect(find.byType(Slider), findsOneWidget);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
+    testWidgets('控制列收起後不訂閱時鐘, 按 OK 立即回來而且游標回到進度條', (tester) async {
+      await open(tester, size: tvSize);
+      expect(seekBar, findsOneWidget);
+      await press(tester, LogicalKeyboardKey.arrowUp);
       await tester.pump(const Duration(milliseconds: 4900));
-      expect(controlsOpacity(tester), 1);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
+      expect(hud, findsOneWidget);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expect(onAction(tester, 'play'), isTrue);
       await tester.pump(const Duration(milliseconds: 4900));
-      expect(controlsOpacity(tester), 1, reason: '操作後應重新算 5 秒');
-      await tester.pump(const Duration(milliseconds: 100));
-      expect(find.byType(Slider), findsNothing);
-      expect(controlsOpacity(tester), 0);
+      expect(hud, findsOneWidget, reason: '操作後應重新算 5 秒');
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(hud, findsNothing);
+      expect(seekBar, findsNothing);
       for (var i = 0; i < 10; i++) {
         player.actual += const Duration(milliseconds: 100);
         await tester.pump(const Duration(milliseconds: 100));
         expect(tester.binding.hasScheduledFrame, isFalse,
             reason: '隱藏的播放控制列不該每次進度回報都要求幀');
       }
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump();
-      expect(find.byType(Slider), findsOneWidget);
-      expect(controlsOpacity(tester), 1);
-      await tester.tap(find.byTooltip('設定'));
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('播放設定'), findsOneWidget);
-      expect(find.byKey(const ValueKey('player-timeline')), findsNothing,
-          reason: '設定選單蓋住控制列時不該繼續更新底下的進度條');
+      await press(tester, LogicalKeyboardKey.arrowUp);
+      expect(hud, findsOneWidget);
+      expect(onSeekBar(tester), isTrue, reason: '收起來再叫出來, 游標從進度條開始');
+      expect(player.playing, isTrue, reason: '上下只是叫出控制列');
+      expect(player.seeks, isEmpty);
+      await press(tester, LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.playing, isFalse);
+      // 暫停著的時候控制列不會自己收
+      await tester.pump(kControlsIdle + const Duration(seconds: 2));
+      expect(hud, findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('上下導覽反覆回到播放鍵, 不會誤改進度', (tester) async {
-      await open(tester);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
-      expect(focused(), 'player-play');
-      for (var i = 0; i < 8; i++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-        await tester.pump();
-        expect(focused(), 'player-timeline');
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-        await tester.pump();
-        expect(focused(), 'player-play');
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-        await tester.pump();
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-        await tester.pump();
-        expect(focused(), isNot('player-timeline'));
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-        await tester.pump();
-        expect(focused(), 'player-play', reason: '下方設定列往上要能選到暫停');
-      }
-      expect(player.seeks, isEmpty);
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump();
-      expect(player.playing, isFalse, reason: '最後選到的要是暫停按鈕');
-      await tester.pumpWidget(const SizedBox());
-    });
-
-    testWidgets('控制列隱藏後按上, 重建完成仍選到播放鍵', (tester) async {
-      await open(tester);
+    testWidgets('下一集的提示卡: OK 就播, 左右照樣是跳轉', (tester) async {
+      seedEpisodes();
+      await open(tester, size: tvSize);
       await tester.pump(kControlsIdle + const Duration(seconds: 1));
-      expect(focused(), 'player-surface');
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
-      await tester.pump();
-      expect(focused(), 'player-play');
-      expect(player.seeks, isEmpty);
+      player.actual = player.duration;
+      player.events.add(VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate, isPlaying: false));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      final card = find.byKey(const ValueKey('next-episode-countdown'));
+      expect(card, findsOneWidget);
+      expect(find.text('第 2 集 · 測試動畫'), findsOneWidget);
+      expect(tester.widget<TvOfferCard>(card).armed, isTrue);
+      expect(hud, findsNothing, reason: '提示卡自己就夠了, 不必連控制列一起蓋上來');
+      final rect = tester.getRect(card);
+      expect(rect.right, lessThanOrEqualTo(tvSize.width - TvLayout.safeX));
+      expect(rect.bottom, lessThanOrEqualTo(tvSize.height - TvLayout.safeY));
+      await capture(tester, 'next');
+      await press(tester, LogicalKeyboardKey.select);
+      await settleIo(tester, () => player.creations == 2);
+      expect(player.sources.last.dataSource.uri, contains('id=2'));
+      expect(card, findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('進度條按 OK 才調整, 確認一次只跳轉一次', (tester) async {
-      await open(tester);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      expect(focused(), 'player-timeline');
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
-      expect(player.seeks, isEmpty);
-      expect(focused(), 'player-play');
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump();
-      expect(find.text('左右調整 · OK 確認 · 返回取消'), findsOneWidget);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
-      expect(player.seeks, isEmpty, reason: '尚未确认不可送 seek');
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(player.seeks, hasLength(1));
-      expect(player.seeks.single.inSeconds, inInclusiveRange(29, 32));
-      expect(focused(), 'player-play');
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump(const Duration(seconds: 1));
-    });
-
-    testWidgets('暫停時返回取消進度調整, 不離開播放頁也不跳轉', (tester) async {
-      await open(tester);
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump();
-      expect(player.playing, isFalse);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
-      await tester.binding.handlePopRoute();
-      await tester.pump();
-      expect(focused(), 'player-play');
-      expect(controlsOpacity(tester), 1);
-      expect(player.seeks, isEmpty);
+    testWidgets('下一集的提示卡: 返回是取消, 不是離開', (tester) async {
+      seedEpisodes();
+      await open(tester, size: tvSize);
+      player.actual = player.duration;
+      player.events.add(VideoEvent(
+          eventType: VideoEventType.isPlayingStateUpdate, isPlaying: false));
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 300));
+      final card = find.byKey(const ValueKey('next-episode-countdown'));
+      expect(card, findsOneWidget);
+      await back(tester);
+      expect(card, findsNothing);
       expect(find.byType(WatchPage), findsOneWidget);
+      await tester.pump(const Duration(seconds: 10));
+      expect(player.creations, 1, reason: '取消之後不會自己跳下一集');
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('一進來就是全螢幕、焦點在播放區: 左右跳轉, OK 暫停並把焦點交給播放鍵', (tester) async {
-      await open(tester);
-      // 電視沒有「離開全螢幕」可言
-      expect(find.byTooltip('全螢幕'), findsNothing);
-      expect(find.byTooltip('離開全螢幕'), findsNothing);
-      expect(find.byTooltip('畫面比例'), findsOneWidget);
-      expect(focused(), 'player-surface');
-      expect(player.playing, true);
-
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(player.seeks, hasLength(1));
-      expect(player.seeks.single.inSeconds, inInclusiveRange(28, 33));
-      expect(find.text('快進 10 秒'), findsOneWidget);
-      // 原生播放器跟上了, 跳轉才算結束
-      player.actual = player.seeks.single;
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(player.playing, true);
-
-      await tester.sendKeyEvent(LogicalKeyboardKey.select, platform: 'android');
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(player.playing, false);
-      expect(focused(), 'player-play');
-
-      // 焦點在控制列上的時候, 左右是在按鈕之間移動, 不是跳轉
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(player.seeks, hasLength(1));
-      expect(focused(), isNot('player-play'));
-
-      // 遙控器上的播放鍵不管焦點在哪都算
-      await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlayPause,
-          platform: 'android');
-      await tester.pump(const Duration(milliseconds: 300));
-      expect(player.playing, true);
-
-      // 控制列自己收起來之後焦點回到播放區, 左右又是跳轉
-      await tester.pump(kControlsIdle + const Duration(seconds: 1));
-      expect(controlsOpacity(tester), 0);
-      expect(focused(), 'player-surface');
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-      await tester.pump(const Duration(milliseconds: 150));
-      expect(player.seeks, hasLength(2));
-
+    testWidgets('播不出來: 畫面上寫原因, OK 重試', (tester) async {
+      player.failInitialisation = true;
+      await open(tester, size: tvSize);
+      await settleIo(tester,
+          () => find.byKey(const ValueKey('tv-error')).evaluate().isNotEmpty);
+      expect(find.textContaining('這台裝置'), findsOneWidget,
+          reason: '電視上不該寫「手機」');
+      expect(find.text('重試'), findsOneWidget);
+      await capture(tester, 'error');
+      final before = player.creations;
+      player.failInitialisation = false;
+      await press(tester, LogicalKeyboardKey.select);
+      await settleIo(tester, () => player.playing);
+      expect(player.creations, greaterThan(before));
+      expect(find.byKey(const ValueKey('tv-error')), findsNothing);
       await tester.pumpWidget(const SizedBox());
-      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('滑鼠 / 空中飛鼠也能用: 點按鈕、點進度條, 焦點不會被帶走', (tester) async {
+      await open(tester, size: tvSize);
+      await tester.tap(action('play'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.playing, isFalse);
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'player-surface');
+      final bar = tester.getRect(seekBar);
+      await tester.tapAt(Offset(bar.left + bar.width / 2, bar.center.dy));
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(player.seeks.single.inSeconds, inInclusiveRange(295, 305));
+      await tester.tap(action('settings'));
+      await tester.pump();
+      expect(panel, findsOneWidget);
+      final danmaku = state.prefs.danmakuOn;
+      await tester.tap(find.text('彈幕'));
+      await tester.pump();
+      expect(state.prefs.danmakuOn, !danmaku);
+      expect(row(tester, '彈幕').toggle, !danmaku);
+      // 點面板外面 = 收掉; 之後遙控器照樣接得上
+      await tester.tapAt(const Offset(200, 270));
+      await tester.pump();
+      expect(panel, findsNothing);
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'player-surface');
+      await press(tester, LogicalKeyboardKey.arrowUp);
+      expect(onSeekBar(tester), isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('畫面上的東西都離邊緣 5%: 電視會裁掉最外面那一圈', (tester) async {
+      seedEpisodes();
+      await open(tester, size: tvSize);
+      await settleIo(tester, () => find.text('測試動畫').evaluate().isNotEmpty);
+      final safe = Rect.fromLTRB(TvLayout.safeX, TvLayout.safeY,
+          tvSize.width - TvLayout.safeX, tvSize.height - TvLayout.safeY);
+      void inside(Finder finder, String what) {
+        final rect = tester.getRect(finder);
+        expect(
+            rect.left >= safe.left - 0.5 &&
+                rect.top >= safe.top - 0.5 &&
+                rect.right <= safe.right + 0.5 &&
+                rect.bottom <= safe.bottom + 0.5,
+            isTrue,
+            reason: '$what 超出安全範圍: $rect');
+      }
+
+      inside(find.byKey(const ValueKey('tv-title')), '片名');
+      inside(seekBar, '進度條');
+      for (final name in [
+        'previous',
+        'play',
+        'next',
+        'episodes',
+        'danmaku',
+        'rate',
+        'quality',
+        'settings'
+      ]) {
+        inside(action(name), name);
+      }
+      // 字夠大: 三公尺外看得到
+      expect(tester.widget<Text>(find.byKey(const ValueKey('tv-title'))).style!
+          .fontSize, greaterThanOrEqualTo(24));
+      await capture(tester, 'hud');
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      await capture(tester, 'hud-actions');
+      await moveTo(tester, 'settings');
+      await press(tester, LogicalKeyboardKey.select);
+      await capture(tester, 'settings');
+      await tester.pumpWidget(const SizedBox());
     });
 
     testWidgets('手機遙控: 播放頁把進度報給手機, 手機拖進度條叫得動', (tester) async {
@@ -3052,7 +3430,7 @@ void main() {
         TvRemoteHost.current = null;
         host.dispose();
       });
-      await open(tester);
+      await open(tester, size: tvSize);
       expect(host.player, isNotNull);
       await tester.pump(const Duration(seconds: 1));
       final now = host.published.whereType<NowPlaying>().last;
@@ -3072,7 +3450,7 @@ void main() {
     testWidgets('手機丟過來的集數從手機看到的那一秒開始', (tester) async {
       levels.install(tester);
       addTearDown(() => levels.remove(tester));
-      await resizeViewport(tester, const Size(960, 540));
+      await resizeViewport(tester, tvSize);
       await tester.pumpWidget(MaterialApp(
           theme: buildTheme(brightness: Brightness.dark, tv: true),
           home: WatchPage(state: state, sn: '1', startAt: 125)));
@@ -3086,10 +3464,10 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     });
 
-    testWidgets('返回鍵: 播放中先收控制列, 再按一次才離開', (tester) async {
+    Future<void> pushPlayer(WidgetTester tester) async {
       levels.install(tester);
       addTearDown(() => levels.remove(tester));
-      await resizeViewport(tester, const Size(960, 540));
+      await resizeViewport(tester, tvSize);
       await tester.pumpWidget(MaterialApp(
           theme: buildTheme(brightness: Brightness.dark, tv: true),
           home: const Scaffold(body: Text('home'))));
@@ -3099,13 +3477,17 @@ void main() {
       for (var i = 0; i < 10; i++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
+    }
+
+    testWidgets('返回鍵: 播放中先收控制列, 再按一次才離開', (tester) async {
+      await pushPlayer(tester);
       expect(player.playing, true);
-      expect(controlsOpacity(tester), 1);
+      expect(hud, findsOneWidget);
 
       await tester.binding.handlePopRoute();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(WatchPage), findsOneWidget);
-      expect(controlsOpacity(tester), 0);
+      expect(hud, findsNothing);
 
       await tester.binding.handlePopRoute();
       // 退場動畫跑完之後, 下一個 frame 才把整頁拿掉
@@ -3115,6 +3497,37 @@ void main() {
       expect(find.byType(WatchPage), findsNothing);
       expect(find.text('home'), findsOneWidget);
 
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 1));
+    });
+
+    testWidgets('返回鍵: 面板、控制列一層一層收, 暫停著的時候直接離開', (tester) async {
+      await state.prefs.setRate(1);
+      await pushPlayer(tester);
+      await moveTo(tester, 'settings');
+      await press(tester, LogicalKeyboardKey.select);
+      await press(tester, LogicalKeyboardKey.select);
+      expect(focusedRow(tester), '正常');
+      await back(tester);
+      expect(focusedRow(tester), '播放速度');
+      await back(tester);
+      expect(panel, findsNothing);
+      expect(hud, findsOneWidget);
+      await back(tester);
+      expect(hud, findsNothing);
+      expect(find.byType(WatchPage), findsOneWidget);
+
+      // 暫停著: 控制列本來就不會自己收, 這時按返回是真的要走
+      await press(tester, LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(player.playing, isFalse);
+      expect(hud, findsOneWidget);
+      await tester.binding.handlePopRoute();
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 250));
+      }
+      expect(find.byType(WatchPage), findsNothing);
+      expect(find.text('home'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(seconds: 1));
     });
